@@ -133,10 +133,15 @@ pub enum Error {
     BvecOffsetMissing,
     #[error("bio_vec.bv_len missing")]
     BvecLenMissing,
-    #[error("bio_vec base is null")]
-    BvecNullBase,
-    #[error("failed to read bio_vec")]
-    FailedToReadBioVec,
+    #[error("page virtual address is null")]
+    PageNullBase,
+    #[error("failed to read page")]
+    FailedToReadPage,
+    // sk_buff related
+    #[error("sk_buff member missing")]
+    SkbMemberMissing,
+    #[error("skb_frag member missing")]
+    SkbFragMemberMissing,
     #[error("Unsupported target arch")]
     UnsupportedArch,
 }

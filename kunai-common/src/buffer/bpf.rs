@@ -1,6 +1,6 @@
 use core::cmp::min;
 
-use crate::co_re::{bio_vec, iov_iter, iovec};
+use crate::co_re::{bio_vec, iov_iter, iovec, page, sk_buff};
 use crate::utils::verifier_clamp;
 use aya_ebpf::check_bounds_signed;
 use aya_ebpf::helpers::{generated, *};
@@ -87,31 +87,69 @@ impl<const N: usize> Buffer<N> {
             let bv_offset = bvec.bv_offset().ok_or(Error::BvecOffsetMissing)?;
             let bv_len = bvec.bv_len().ok_or(Error::BvecLenMissing)?;
 
-            let bvec_data = if let Some(pa) = page.page_to_virt() {
+            self.append_page(page, bv_offset, bv_len)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn append_page(&mut self, page: page, offset: u32, len: u32) -> Result<(), Error> {
+        unsafe {
+            let data = if let Some(pa) = page.page_to_virt() {
                 if pa.is_null() {
-                    return Err(Error::BvecNullBase);
+                    return Err(Error::PageNullBase);
                 }
-                pa.byte_offset(bv_offset as isize)
+                pa.byte_offset(offset as isize)
             } else {
                 return Err(Error::UnsupportedArch);
             };
 
-            let size = min(self.space_left() as i64, bv_len as i64);
+            let size = min(self.space_left() as i64, len as i64);
 
-            let offset = verifier_clamp(self.len() as i64, 0, N as i64) as usize;
+            let dst_offset = verifier_clamp(self.len() as i64, 0, N as i64) as usize;
 
-            if let Some(dst) = self.buf.get_mut(offset..N).map(|d| d.as_mut_ptr()) {
+            if let Some(dst) = self.buf.get_mut(dst_offset..N).map(|d| d.as_mut_ptr()) {
                 if generated::bpf_probe_read_kernel(
                     dst as *mut _,
                     verifier_clamp(size, 0, N as i64) as u32,
-                    bvec_data,
+                    data,
                 ) < 0
                 {
-                    return Err(Error::FailedToReadBioVec);
+                    return Err(Error::FailedToReadPage);
                 }
 
                 self.len += size as usize;
             }
+            Ok(())
+        }
+    }
+
+    /// Reads the data of `skb` from `skb->data`: the head first, then up to
+    /// `MAX_FRAGS` page fragments. Packets chained in `frag_list` are not read.
+    #[inline(always)]
+    pub unsafe fn fill_from_skb<const MAX_FRAGS: usize>(
+        &mut self,
+        skb: sk_buff,
+    ) -> Result<(), Error> {
+        unsafe {
+            let data = skb.data().ok_or(Error::SkbMemberMissing)?;
+            let headlen = skb.headlen().ok_or(Error::SkbMemberMissing)?;
+            self.read_kernel_at(data, headlen)?;
+
+            let shinfo = skb.shinfo().ok_or(Error::SkbMemberMissing)?;
+            let nr_frags = shinfo.nr_frags().ok_or(Error::SkbMemberMissing)? as usize;
+            let frags = shinfo.frags().ok_or(Error::SkbMemberMissing)?;
+
+            for i in 0..MAX_FRAGS {
+                if self.is_full() || i >= nr_frags {
+                    break;
+                }
+                let frag = frags.get(i);
+                let page = frag.page().ok_or(Error::SkbFragMemberMissing)?;
+                let offset = frag.offset().ok_or(Error::SkbFragMemberMissing)?;
+                let len = frag.len().ok_or(Error::SkbFragMemberMissing)?;
+                self.append_page(page, offset, len)?;
+            }
+
             Ok(())
         }
     }
