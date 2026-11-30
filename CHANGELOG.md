@@ -49,8 +49,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `creds_tampered` event: reports a task whose credentials (user and group
   ids, capabilities) differ from the ones Kunai tracked since its creation
   or its last `commit_creds`.
-- Rules can include or exclude events, for finer control over event
-  selection (gene 0.7).
+- Rules accept `decision: exclude` to leave matching events out of
+  detections or filters (gene 0.7).
 - Rule operators from gene 0.9: `matches` (alias of `~=`), `contains`,
   `startswith`, `endswith`, and their case-insensitive forms `imatches`,
   `iequals`, `icontains`, `istartswith`, `iendswith` (ASCII letters only).
@@ -102,6 +102,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answers can still be forged.
 - File scans never open special files for reading, cap reads at the
   opened length and publish no digest when a read fails.
+- eBPF probes reject a file descriptor equal to the size of the task's fd
+  table. One slot past the end of the table was read.
 
 ### Fixed
 
