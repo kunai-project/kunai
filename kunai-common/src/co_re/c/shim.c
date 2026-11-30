@@ -775,11 +775,45 @@ SHIM_REF(sock_common, skc_v6_rcv_saddr);
 struct sk_buff
 {
 	unsigned int len;
+	unsigned int data_len;
+	__u16 transport_header;
+	__u16 network_header;
+	__be16 protocol;
+	// an offset from head on 64-bit kernels
+	unsigned int end;
+	unsigned char *head;
 	unsigned char *data;
 } __attribute__((preserve_access_index));
 
 SHIM(sk_buff, len);
+SHIM(sk_buff, data_len);
+SHIM(sk_buff, transport_header);
+SHIM(sk_buff, network_header);
+SHIM(sk_buff, protocol);
+SHIM(sk_buff, end);
+SHIM(sk_buff, head);
 SHIM(sk_buff, data);
+
+// skb_frag_t since 6.9, a struct bio_vec before
+struct skb_frag
+{
+	unsigned long netmem;
+	unsigned int len;
+	unsigned int offset;
+} __attribute__((preserve_access_index));
+
+SHIM(skb_frag, netmem);
+SHIM(skb_frag, len);
+SHIM(skb_frag, offset);
+
+struct skb_shared_info
+{
+	__u8 nr_frags;
+	struct skb_frag frags[1];
+} __attribute__((preserve_access_index));
+
+SHIM(skb_shared_info, nr_frags);
+ARRAY_SHIM(skb_shared_info, frags);
 
 struct sk_buff_list
 {
@@ -883,6 +917,13 @@ struct bio_vec
 SHIM(bio_vec, bv_page);
 SHIM(bio_vec, bv_len);
 SHIM(bio_vec, bv_offset);
+
+struct skb_shared_info___pre_6_9
+{
+	struct bio_vec frags[1];
+} __attribute__((preserve_access_index));
+
+ARRAY_SHIM(skb_shared_info___pre_6_9, frags);
 
 struct iov_iter
 {

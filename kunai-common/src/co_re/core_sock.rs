@@ -2,7 +2,7 @@ use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{bpf_probe_read_kernel_buf, bpf_probe_read_user_buf};
 
 use super::bindings::{self, *};
-use super::{CoRe, iov_iter, iovec, rust_shim_kernel_impl, rust_shim_user_impl};
+use super::{CoRe, bio_vec, iov_iter, iovec, page, rust_shim_kernel_impl, rust_shim_user_impl};
 
 #[allow(non_camel_case_types)]
 pub type in6_addr = CoRe<bindings::in6_addr>;
@@ -188,7 +188,127 @@ pub type sk_buff = CoRe<bindings::sk_buff>;
 
 impl sk_buff {
     rust_shim_kernel_impl!(pub, sk_buff, len, u32);
+    rust_shim_kernel_impl!(pub, sk_buff, data_len, u32);
+    rust_shim_kernel_impl!(pub, sk_buff, transport_header, u16);
+    rust_shim_kernel_impl!(pub, sk_buff, network_header, u16);
+    rust_shim_kernel_impl!(pub, sk_buff, protocol, u16);
+    rust_shim_kernel_impl!(pub, sk_buff, end, u32);
+    rust_shim_kernel_impl!(pub, sk_buff, head, *mut u8);
     rust_shim_kernel_impl!(pub, sk_buff, data, *mut u8);
+
+    /// Size of the data stored in the skb head, the rest is in fragments.
+    #[inline(always)]
+    pub unsafe fn headlen(&self) -> Option<u32> {
+        unsafe { self.len()?.checked_sub(self.data_len()?) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn network_header_ptr(&self) -> Option<*const u8> {
+        unsafe {
+            Some(
+                self.head()?
+                    .wrapping_add(self.network_header()? as usize)
+                    .cast_const(),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn transport_header_ptr(&self) -> Option<*const u8> {
+        unsafe {
+            Some(
+                self.head()?
+                    .wrapping_add(self.transport_header()? as usize)
+                    .cast_const(),
+            )
+        }
+    }
+
+    /// Equivalent of the kernel's `skb_shinfo()` on 64-bit kernels,
+    /// where `end` is an offset from `head`.
+    #[inline(always)]
+    pub unsafe fn shinfo(&self) -> Option<skb_shared_info> {
+        unsafe {
+            let shinfo = self.head()?.wrapping_add(self.end()? as usize);
+            Some(skb_shared_info::from_ptr(shinfo as *const _))
+        }
+    }
+}
+
+// skb_shared_info.frags holds struct bio_vec before 6.9
+#[allow(non_camel_case_types)]
+type skb_shared_info___pre_6_9 = CoRe<bindings::skb_shared_info___pre_6_9>;
+
+impl skb_shared_info___pre_6_9 {
+    rust_shim_kernel_impl!(pub(self), skb_shared_info___pre_6_9, frags, bio_vec);
+}
+
+#[allow(non_camel_case_types)]
+pub type skb_shared_info = CoRe<bindings::skb_shared_info>;
+
+impl skb_shared_info {
+    rust_shim_kernel_impl!(pub, skb_shared_info, nr_frags, u8);
+    rust_shim_kernel_impl!(pub(self), _frags, skb_shared_info, frags, skb_frag);
+
+    /// Pointer to the first fragment.
+    #[inline(always)]
+    pub unsafe fn frags(&self) -> Option<skb_frag> {
+        unsafe {
+            self._frags().or_else(|| {
+                let old = skb_shared_info___pre_6_9::from_ptr(self.as_ptr() as *const _);
+                old.frags()
+                    .map(|bvec| skb_frag::from_ptr(bvec.as_ptr() as *const _))
+            })
+        }
+    }
+}
+
+/// Set in a `netmem_ref` that is not a `struct page` (devmem, io_uring zero-copy).
+const NET_IOV: u64 = 0x01;
+
+#[allow(non_camel_case_types)]
+pub type skb_frag = CoRe<bindings::skb_frag>;
+
+impl skb_frag {
+    rust_shim_kernel_impl!(pub(self), _netmem, skb_frag, netmem, u64);
+    rust_shim_kernel_impl!(pub(self), _len, skb_frag, len, u32);
+    rust_shim_kernel_impl!(pub(self), _offset, skb_frag, offset, u32);
+
+    #[inline(always)]
+    pub unsafe fn get(&self, i: usize) -> Self {
+        unsafe { self.as_ptr().add(i).into() }
+    }
+
+    // struct skb_frag only exists since 6.9, before fragments are struct bio_vec
+    #[inline(always)]
+    fn as_bio_vec(&self) -> bio_vec {
+        bio_vec::from_ptr(self.as_ptr() as *const _)
+    }
+
+    /// The page holding the fragment, `None` for memory that is not a page.
+    #[inline(always)]
+    pub unsafe fn page(&self) -> Option<page> {
+        unsafe {
+            let Some(netmem) = self._netmem() else {
+                return self.as_bio_vec().bv_page();
+            };
+            if netmem & NET_IOV != 0 {
+                return None;
+            }
+            Some(page::from_ptr(netmem as *const _))
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::len_without_is_empty)]
+    pub unsafe fn len(&self) -> Option<u32> {
+        unsafe { self._len().or_else(|| self.as_bio_vec().bv_len()) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn offset(&self) -> Option<u32> {
+        unsafe { self._offset().or_else(|| self.as_bio_vec().bv_offset()) }
+    }
 }
 
 #[allow(non_camel_case_types)]

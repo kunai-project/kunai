@@ -1847,6 +1847,12 @@ unsafe extern "C" {
 #[derive(Debug, Copy, Clone)]
 pub struct sk_buff {
     pub len: ::core::ffi::c_uint,
+    pub data_len: ::core::ffi::c_uint,
+    pub transport_header: __u16,
+    pub network_header: __u16,
+    pub protocol: __be16,
+    pub end: ::core::ffi::c_uint,
+    pub head: *mut ::core::ffi::c_uchar,
     pub data: *mut ::core::ffi::c_uchar,
 }
 unsafe extern "C" {
@@ -1859,6 +1865,60 @@ unsafe extern "C" {
     pub fn shim_sk_buff_len_exists(sk_buff: *mut sk_buff) -> bool;
 }
 unsafe extern "C" {
+    pub fn shim_sk_buff_data_len(sk_buff: *mut sk_buff) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_data_len_user(sk_buff: *mut sk_buff) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_data_len_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_transport_header(sk_buff: *mut sk_buff) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_transport_header_user(sk_buff: *mut sk_buff) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_transport_header_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_network_header(sk_buff: *mut sk_buff) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_network_header_user(sk_buff: *mut sk_buff) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_network_header_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_protocol(sk_buff: *mut sk_buff) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_protocol_user(sk_buff: *mut sk_buff) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_protocol_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_end(sk_buff: *mut sk_buff) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_end_user(sk_buff: *mut sk_buff) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_end_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_head(sk_buff: *mut sk_buff) -> *mut ::core::ffi::c_uchar;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_head_user(sk_buff: *mut sk_buff) -> *mut ::core::ffi::c_uchar;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_head_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
     pub fn shim_sk_buff_data(sk_buff: *mut sk_buff) -> *mut ::core::ffi::c_uchar;
 }
 unsafe extern "C" {
@@ -1866,6 +1926,68 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn shim_sk_buff_data_exists(sk_buff: *mut sk_buff) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct skb_frag {
+    pub netmem: ::core::ffi::c_ulong,
+    pub len: ::core::ffi::c_uint,
+    pub offset: ::core::ffi::c_uint,
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_netmem(skb_frag: *mut skb_frag) -> ::core::ffi::c_ulong;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_netmem_user(skb_frag: *mut skb_frag) -> ::core::ffi::c_ulong;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_netmem_exists(skb_frag: *mut skb_frag) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_len(skb_frag: *mut skb_frag) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_len_user(skb_frag: *mut skb_frag) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_len_exists(skb_frag: *mut skb_frag) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_offset(skb_frag: *mut skb_frag) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_offset_user(skb_frag: *mut skb_frag) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_skb_frag_offset_exists(skb_frag: *mut skb_frag) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct skb_shared_info {
+    pub nr_frags: __u8,
+    pub frags: [skb_frag; 1usize],
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info_nr_frags(
+        skb_shared_info: *mut skb_shared_info,
+    ) -> ::core::ffi::c_uchar;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info_nr_frags_user(
+        skb_shared_info: *mut skb_shared_info,
+    ) -> ::core::ffi::c_uchar;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info_nr_frags_exists(skb_shared_info: *mut skb_shared_info) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info_frags(skb_shared_info: *mut skb_shared_info) -> *mut skb_frag;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info_frags_user(skb_shared_info: *mut skb_shared_info) -> *mut skb_frag;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info_frags_exists(skb_shared_info: *mut skb_shared_info) -> bool;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2110,6 +2232,26 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn shim_bio_vec_bv_offset_exists(bio_vec: *mut bio_vec) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct skb_shared_info___pre_6_9 {
+    pub frags: [bio_vec; 1usize],
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info___pre_6_9_frags(
+        skb_shared_info___pre_6_9: *mut skb_shared_info___pre_6_9,
+    ) -> *mut bio_vec;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info___pre_6_9_frags_user(
+        skb_shared_info___pre_6_9: *mut skb_shared_info___pre_6_9,
+    ) -> *mut bio_vec;
+}
+unsafe extern "C" {
+    pub fn shim_skb_shared_info___pre_6_9_frags_exists(
+        skb_shared_info___pre_6_9: *mut skb_shared_info___pre_6_9,
+    ) -> bool;
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
