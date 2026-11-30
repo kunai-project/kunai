@@ -1,4 +1,8 @@
+use core::ffi::c_int;
+
 use aya_ebpf::helpers::bpf_probe_read_kernel;
+
+use crate::utils::fd_in_table;
 
 use super::bindings::{self, *};
 use super::{CoRe, core_read_kernel, file, rust_shim_kernel_impl};
@@ -22,13 +26,14 @@ impl files_struct {
     /// as it always points to the good array containing fds.
     /// NB: fd_array is not reliable because it can be remapped.
     #[inline(always)]
-    pub unsafe fn get_file(&self, fd: usize) -> Option<file> {
+    pub unsafe fn get_file(&self, fd: c_int) -> Option<file> {
         unsafe {
-            if fd <= core_read_kernel!(self, fdt, max_fds)? as usize {
-                let ptr = bpf_probe_read_kernel(core_read_kernel!(self, fdt, fd)?.add(fd)).ok()?;
-                return Some(ptr.into());
+            if !fd_in_table(fd, core_read_kernel!(self, fdt, max_fds)?) {
+                return None;
             }
-            None
+            let fds = core_read_kernel!(self, fdt, fd)?;
+            let ptr = bpf_probe_read_kernel(fds.add(fd as usize)).ok()?;
+            Some(ptr.into())
         }
     }
 }

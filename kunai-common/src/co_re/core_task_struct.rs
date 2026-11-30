@@ -1,3 +1,5 @@
+use core::ffi::c_int;
+
 use aya_ebpf::helpers::{
     bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_task_btf,
     bpf_probe_read_kernel_buf,
@@ -92,7 +94,7 @@ impl task_struct {
     #[inline(always)]
     /// this is a shortcut function to easily get a file from its fd
     /// looking up the task_struct fdtable.
-    pub unsafe fn get_fd(&self, fd: usize) -> Option<file> {
+    pub unsafe fn get_fd(&self, fd: c_int) -> Option<file> {
         unsafe { core_read_kernel!(self, files)?.get_file(fd) }
     }
 }
