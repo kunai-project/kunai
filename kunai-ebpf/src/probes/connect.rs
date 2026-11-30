@@ -63,9 +63,7 @@ unsafe fn try_exit_connect(
         let current = task_struct::current();
 
         // get the file corresponding to that fd
-        let file = current
-            .get_fd(fd as usize)
-            .ok_or(ProbeError::FileNotFound)?;
+        let file = current.get_fd(fd).ok_or(ProbeError::FileNotFound)?;
 
         // we raise an error if file is null
         if file.is_null() {

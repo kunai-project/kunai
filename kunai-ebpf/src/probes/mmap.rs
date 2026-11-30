@@ -38,9 +38,7 @@ unsafe fn try_sys_enter_mmap(ctx: &RawSysEnterContext) -> ProbeResult<()> {
         if fd >= 0 && prot & PROT_EXEC as u64 == PROT_EXEC as u64 {
             let current = task_struct::current();
 
-            let file = current
-                .get_fd(fd as usize)
-                .ok_or(ProbeError::FileNotFound)?;
+            let file = current.get_fd(fd).ok_or(ProbeError::FileNotFound)?;
 
             if file.is_null() {
                 return Err(ProbeError::FileNotFound);
