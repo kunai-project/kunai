@@ -50,21 +50,23 @@ impl pt_regs {
     rust_shim_kernel_impl!(pt_regs, syscallno, i32);
 
     unsafe fn syscall_arg_at(&self, index: usize) -> Option<u64> {
-        match index {
-            0 => self.reg0(),
-            1 => self.reg1(),
-            2 => self.reg2(),
-            3 => self.reg3(),
-            4 => self.reg4(),
-            5 => self.reg5(),
-            6 => self.reg6(),
-            7 => self.reg7(),
-            _ => None,
+        unsafe {
+            match index {
+                0 => self.reg0(),
+                1 => self.reg1(),
+                2 => self.reg2(),
+                3 => self.reg3(),
+                4 => self.reg4(),
+                5 => self.reg5(),
+                6 => self.reg6(),
+                7 => self.reg7(),
+                _ => None,
+            }
         }
     }
 
     pub(crate) unsafe fn sys_nr(&self) -> Option<i64> {
-        self.syscallno().map(|v| v as i64)
+        unsafe { self.syscallno().map(|v| v as i64) }
     }
 }
 
