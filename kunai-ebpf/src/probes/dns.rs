@@ -1,106 +1,155 @@
 use super::*;
 use aya_ebpf::{
+    EbpfContext,
     cty::{c_int, c_void, size_t},
     programs::{ProbeContext, RetProbeContext},
 };
 
-use co_re::sockaddr;
 use kunai_common::{
     co_re::task_struct,
     kprobe::ProbeFn,
-    net::{SaFamily, SockAddr, SocketInfo},
+    net::{IpProto, SaFamily, SockAddr, SocketInfo},
 };
 
 const DNS_HEADER_SIZE: usize = 12;
-
-enum Udata {
-    Buf(*const c_void, usize),
-}
-
-struct SockHelper {
-    socket: co_re::socket,
-    udata: Udata,
-}
-
-impl SockHelper {
-    fn from_ubuf(s: co_re::socket, ubuf: *const c_void, size: usize) -> Self {
-        Self {
-            socket: s,
-            udata: Udata::Buf(ubuf, size),
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn dns_event(
-        &self,
-        ctx: &RetProbeContext,
-        opt_server: Option<SockAddr>, // optional server IpPort
-        tcp_header: bool,             // whether the data contains tcp_header
-    ) -> ProbeResult<()> {
-        unsafe {
-            let socket = self.socket;
-            let sock = core_read_kernel!(socket, sk)?;
-            let sk_common = core_read_kernel!(sock, sk_common)?;
-
-            let si = SocketInfo::try_from(sock)?;
-
-            // we process only IPv4 and IPv6
-            if !si.is_family(SaFamily::AF_INET) && !si.is_family(SaFamily::AF_INET6) {
-                return Ok(());
-            }
-
-            // in some cases it ip/port info is empty in socket
-            // if there is an optional server it takes precedence over addr got from socket
-            let dst = match opt_server {
-                Some(server) => server,
-                None => SockAddr::dst_from_sock_common(sk_common).unwrap_or_default(),
-            };
-
-            // we don't take protocol communicating on other ports than dns
-            if dst.port() != 53 {
-                return Ok(());
-            }
-
-            alloc::init()?;
-            let event = alloc::alloc_zero::<DnsQueryEvent>()?;
-
-            event.data.socket = si;
-            event.data.src = SockAddr::src_from_sock_common(sk_common)?;
-            event.data.dst = dst;
-            event.data.tcp_header = tcp_header;
-
-            match self.udata {
-                Udata::Buf(ubuf, size) => {
-                    if size < DNS_HEADER_SIZE {
-                        return Ok(());
-                    }
-                    event.data.data.read_user_at(ubuf, size as u32)?
-                }
-            }
-
-            event.init_from_current_task(Type::DnsQuery)?;
-            pipe_event(ctx, event);
-
-            Ok(())
-        }
-    }
-}
+const DNS_PORT: u16 = 53;
+// DNS_MAX_PACKET_SIZE bytes fit in a few page fragments
+const SKB_FRAGS_READ: usize = 4;
 
 #[inline(always)]
-unsafe fn is_dns_dst(sock: &co_re::sock) -> Result<bool, ProbeError> {
+unsafe fn init_dns_event(
+    event: &mut DnsQueryEvent,
+    sock: co_re::sock,
+    server: SockAddr,
+) -> ProbeResult<()> {
     unsafe {
-        let si = SocketInfo::try_from(*sock)?;
+        let sk_common = core_read_kernel!(sock, sk_common)?;
 
-        // return if socket neither is INET nor INET6
-        if !si.is_family(SaFamily::AF_INET) && !si.is_family(SaFamily::AF_INET6) {
-            return Ok(false);
+        event.data.socket = SocketInfo::try_from(sock)?;
+        event.data.src = SockAddr::src_from_sock_common(sk_common)?;
+        event.data.dst = server;
+        event.init_from_current_task(Type::DnsQuery)?;
+
+        Ok(())
+    }
+}
+
+/// match-proto:v5.0:net/ipv4/udp.c:void skb_consume_udp(struct sock *sk, struct sk_buff *skb, int len)
+/// match-proto:latest:net/ipv4/udp.c:void skb_consume_udp(struct sock *sk, struct sk_buff *skb, int len)
+#[kprobe(function = "skb_consume_udp")]
+pub fn net_dns_skb_consume_udp(ctx: ProbeContext) -> u32 {
+    if is_current_loader_task() {
+        return errors::BPF_PROG_SUCCESS;
+    }
+
+    match unsafe { try_skb_consume_udp(&ctx) } {
+        Ok(_) => errors::BPF_PROG_SUCCESS,
+        Err(s) => {
+            error!(&ctx, s);
+            errors::BPF_PROG_FAILURE
+        }
+    }
+}
+
+// udp_recvmsg and udpv6_recvmsg call skb_consume_udp in the receiving task,
+// after the datagram is copied to userland. Server address and payload come
+// from the kernel's packet, not from memory the task can rewrite.
+unsafe fn try_skb_consume_udp(ctx: &ProbeContext) -> ProbeResult<()> {
+    unsafe {
+        let sock = co_re::sock::from_ptr(kprobe_arg!(ctx, 0)?);
+        let skb = co_re::sk_buff::from_ptr(kprobe_arg!(ctx, 1)?);
+        let len: c_int = kprobe_arg!(ctx, 2)?;
+
+        // MSG_PEEK passes a negative length, the datagram is reported once consumed
+        if len <= 0 {
+            return Ok(());
         }
 
-        let sock_common = core_read_kernel!(sock, sk_common)?;
-        let dst = SockAddr::dst_from_sock_common(sock_common)?;
+        let server = SockAddr::src_from_udp_skb(skb)?;
+        if server.port() != DNS_PORT {
+            return Ok(());
+        }
 
-        // filter on dst port
-        Ok(dst.port() == 53)
+        let skb_len = core_read_kernel!(skb, len)?;
+        if skb_len < DNS_HEADER_SIZE as u32 {
+            return Ok(());
+        }
+
+        alloc::init()?;
+        let event = alloc::alloc_zero::<DnsQueryEvent>()?;
+
+        init_dns_event(event, sock, server)?;
+        event.data.data.fill_from_skb::<SKB_FRAGS_READ>(skb)?;
+        if event.data.data.len() < skb_len as usize {
+            event.data.error = DnsError::TruncatedData;
+        }
+
+        pipe_event(ctx, event);
+
+        Ok(())
+    }
+}
+
+/// Returns the socket of `file` if it is a TCP socket connected to a DNS server port.
+#[inline(always)]
+unsafe fn tcp_dns_sock(file: co_re::file) -> ProbeResult<Option<co_re::sock>> {
+    unsafe {
+        if !file.is_sock().unwrap_or(false) {
+            return Ok(None);
+        }
+
+        let socket = co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _);
+        let sock = core_read_kernel!(socket, sk)?;
+        let si = SocketInfo::try_from(sock)?;
+
+        let is_inet = si.is_family(SaFamily::AF_INET) || si.is_family(SaFamily::AF_INET6);
+        if !is_inet || si.proto != IpProto::TCP as u16 {
+            return Ok(None);
+        }
+
+        let sk_common = core_read_kernel!(sock, sk_common)?;
+        let dst = SockAddr::dst_from_sock_common(sk_common)?;
+        if dst.port() != DNS_PORT {
+            return Ok(None);
+        }
+
+        Ok(Some(sock))
+    }
+}
+
+// The server is the socket peer, set by the kernel. The payload is still read
+// from the user buffer, so another thread of the task can rewrite it.
+#[inline(always)]
+unsafe fn tcp_dns_event<C: EbpfContext>(
+    ctx: &C,
+    file: co_re::file,
+    ubuf: *const c_void,
+    size: usize,
+    tcp_header: bool,
+) -> ProbeResult<()> {
+    unsafe {
+        if size < DNS_HEADER_SIZE || ubuf.is_null() {
+            return Ok(());
+        }
+
+        // checked again because the fd may point to another file than at syscall entry
+        let Some(sock) = tcp_dns_sock(file)? else {
+            return Ok(());
+        };
+
+        let sk_common = core_read_kernel!(sock, sk_common)?;
+        let server = SockAddr::dst_from_sock_common(sk_common)?;
+
+        alloc::init()?;
+        let event = alloc::alloc_zero::<DnsQueryEvent>()?;
+
+        init_dns_event(event, sock, server)?;
+        event.data.tcp_header = tcp_header;
+        event.data.data.read_user_at(ubuf, size as u32)?;
+
+        pipe_event(ctx, event);
+
+        Ok(())
     }
 }
 
@@ -129,15 +178,7 @@ unsafe fn try_enter_vfs_read(ctx: &ProbeContext) -> ProbeResult<()> {
         let ubuf: *const u8 = kprobe_arg!(ctx, 1)?;
         let count: size_t = kprobe_arg!(ctx, 2)?;
 
-        if !file.is_sock().unwrap_or(false) || ubuf.is_null() || count == 0 {
-            return Ok(());
-        }
-
-        let socket = co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _);
-        let sock = core_read_kernel!(socket, sk)?;
-
-        // check if it looks like a connection to a DNS server
-        if !is_dns_dst(&sock)? {
+        if ubuf.is_null() || count == 0 || tcp_dns_sock(file)?.is_none() {
             return Ok(());
         }
 
@@ -177,33 +218,20 @@ unsafe fn try_exit_vfs_read(ctx: &RetProbeContext) -> ProbeResult<()> {
             _ => return Ok(()),
         };
 
+        // rc is also the size of the data read
         let rc: c_int = ctx.ret();
-
-        // rc is also the size of the data read so we don't irrelevant cases
-        if rc < DNS_HEADER_SIZE as i32 {
+        if rc <= 0 {
             return Ok(());
         }
 
         let file = co_re::file::from_ptr(kprobe_arg!(&saved_ctx, 0)?);
-        let ubuf: *const u8 = kprobe_arg!(&saved_ctx, 1)?;
+        let ubuf: *const c_void = kprobe_arg!(&saved_ctx, 1)?;
 
         if file.is_null() {
             return Err(ProbeError::NullPointer);
         }
 
-        if !file.is_sock().unwrap_or(false) || ubuf.is_null() {
-            return Ok(());
-        }
-
-        let sh = SockHelper::from_ubuf(
-            co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _),
-            ubuf as *const _,
-            rc as usize,
-        );
-
-        sh.dns_event(ctx, None, true)?;
-
-        Ok(())
+        tcp_dns_event(ctx, file, ubuf, rc as usize, true)
     }
 }
 
@@ -228,10 +256,8 @@ unsafe fn try_enter_sys_recvfrom(ctx: &ProbeContext) -> ProbeResult<()> {
     unsafe {
         let fd: c_int = kprobe_arg!(ctx, 0)?;
         let ubuf: *const u8 = kprobe_arg!(ctx, 1)?;
-        let from_addr = sockaddr::from_ptr(kprobe_arg!(ctx, 4)?);
 
-        let current = task_struct::current();
-        let file = current
+        let file = task_struct::current()
             .get_fd(fd as usize)
             .ok_or(ProbeError::FileNotFound)?;
 
@@ -239,17 +265,7 @@ unsafe fn try_enter_sys_recvfrom(ctx: &ProbeContext) -> ProbeResult<()> {
             return Err(ProbeError::NullPointer);
         }
 
-        if !file.is_sock().unwrap_or(false) || ubuf.is_null() {
-            return Ok(());
-        }
-
-        let socket = co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _);
-        let sock = core_read_kernel!(socket, sk)?;
-
-        // if from_addr isn't null it means we expect the kernel to fill
-        // the remote address during the call. It is possible that socket
-        // does not contain information about the destination address
-        if from_addr.is_null() && !is_dns_dst(&sock)? {
+        if ubuf.is_null() || tcp_dns_sock(file)?.is_none() {
             return Ok(());
         }
 
@@ -287,22 +303,15 @@ unsafe fn try_exit_sys_recvfrom(exit_ctx: &RetProbeContext) -> ProbeResult<()> {
             _ => return Ok(()),
         };
 
+        // rc is also the size of the data read
         let rc: c_int = exit_ctx.ret();
-
-        // rc is also the size of the data read so we don't irrelevant cases
-        if rc < DNS_HEADER_SIZE as i32 {
+        if rc <= 0 {
             return Ok(());
         }
 
         let fd: c_int = kprobe_arg!(ent_probe_ctx, 0)?;
-        let ubuf: *const u8 = kprobe_arg!(ent_probe_ctx, 1)?;
-        let from_addr = sockaddr::from_ptr(kprobe_arg!(ent_probe_ctx, 4)?);
+        let ubuf: *const c_void = kprobe_arg!(ent_probe_ctx, 1)?;
 
-        let mut opt_server = None;
-
-        if let Ok(from) = SockAddr::from_sockaddr_user(from_addr) {
-            opt_server.replace(from);
-        }
         let file = task_struct::current()
             .get_fd(fd as usize)
             .ok_or(ProbeError::FileNotFound)?;
@@ -311,19 +320,7 @@ unsafe fn try_exit_sys_recvfrom(exit_ctx: &RetProbeContext) -> ProbeResult<()> {
             return Err(ProbeError::NullPointer);
         }
 
-        if !file.is_sock().unwrap_or(false) || ubuf.is_null() {
-            return Ok(());
-        }
-
-        let sh = SockHelper::from_ubuf(
-            co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _),
-            ubuf as *const _,
-            rc as usize,
-        );
-
-        sh.dns_event(exit_ctx, opt_server, false)?;
-
-        Ok(())
+        tcp_dns_event(exit_ctx, file, ubuf, rc as usize, false)
     }
 }
 
@@ -347,11 +344,10 @@ pub fn net_dns_enter_sys_recvmsg(ctx: ProbeContext) -> u32 {
 unsafe fn try_enter_sys_recvmsg(ctx: &ProbeContext) -> ProbeResult<()> {
     unsafe {
         let fd: c_int = kprobe_arg!(ctx, 0)?;
-        let current = task_struct::current();
 
         // here getting file from FdMap always fails
         // so we need to lookup task_struct's files->fd_array
-        let file = current
+        let file = task_struct::current()
             .get_fd(fd as usize)
             .ok_or(ProbeError::FileNotFound)?;
 
@@ -360,14 +356,7 @@ unsafe fn try_enter_sys_recvmsg(ctx: &ProbeContext) -> ProbeResult<()> {
             return Err(ProbeError::NullPointer);
         }
 
-        if !file.is_sock().unwrap_or(false) {
-            return Ok(());
-        }
-
-        let socket = co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _);
-        let sock = core_read_kernel!(socket, sk)?;
-
-        if !is_dns_dst(&sock)? {
+        if tcp_dns_sock(file)?.is_none() {
             return Ok(());
         }
 
@@ -407,10 +396,9 @@ unsafe fn try_exit_recvmsg(exit_ctx: &RetProbeContext) -> ProbeResult<()> {
             _ => return Ok(()),
         };
 
+        // rc is also the size of the data read
         let rc: c_int = exit_ctx.ret();
-
-        // rc is also the size of the data read so we don't handle irrelevant cases
-        if rc < DNS_HEADER_SIZE as i32 {
+        if rc <= 0 {
             return Ok(());
         }
 
@@ -424,30 +412,13 @@ unsafe fn try_exit_recvmsg(exit_ctx: &RetProbeContext) -> ProbeResult<()> {
         // occurred too frequently. Since dns_query events work correctly
         // with null file, we now return Ok. Traffic causing null file is
         // likely unrelated to DNS. Note: we cannot verify traffic type.
-        if !file.is_sock().unwrap_or(false) {
+        if file.is_null() {
             return Ok(());
         }
 
         let msg = co_re::user_msghdr::from_ptr(kprobe_arg!(saved_ctx, 1)?);
-
         let ubuf = core_read_user!(msg, msg_iov, iov_base)?;
 
-        let socket = co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _);
-
-        let sh = SockHelper::from_ubuf(socket, ubuf, rc as usize);
-
-        let msg_name = core_read_user!(msg, msg_name)?;
-
-        let mut server = None;
-
-        if !msg_name.is_null() {
-            let addr = co_re::sockaddr::from_ptr(msg_name as *const _);
-            if let Ok(sa) = SockAddr::from_sockaddr(addr) {
-                server = Some(sa)
-            }
-        }
-
-        sh.dns_event(exit_ctx, server, false)?;
-        Ok(())
+        tcp_dns_event(exit_ctx, file, ubuf, rc as usize, false)
     }
 }

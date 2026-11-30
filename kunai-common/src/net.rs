@@ -35,6 +35,12 @@ pub enum Error {
     SaIn6AddrMissing,
     #[error("sockaddr_in6 port member not found")]
     SaIn6PortMissing,
+    #[error("sk_buff member not found")]
+    SkbMemberMissing,
+    #[error("failed to read sk_buff header")]
+    SkbHeaderRead,
+    #[error("sk_buff protocol not supported")]
+    UnsupportedSkbProtocol,
 }
 
 impl From<Error> for ProbeError {

@@ -26,6 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   dropped argument or a dropped event. A `\` right before `xNN` is doubled
   so the text decodes back to the exact bytes. Rules matching such paths
   must use the escaped form. Requires gene 0.9.
+- `dns_server` in `dns_query` events is the source address of the UDP
+  answer packet. Where cgroup BPF programs rewrite socket addresses (e.g.
+  Cilium socket load balancing), it is the real backend instead of the
+  service address used by the application.
 - `kunai replay` no longer runs rule actions (`kill`, `scan-files`).
   Detections are still printed.
 - User and group names of container tasks come from the host's tables.
@@ -89,6 +93,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so a same-size file with copied times no longer inherits previous
   results.
 - Files larger than 100 MB are not hashed or scanned with YARA.
+- `dns_query` events can no longer be forged by the monitored process.
+  The DNS server address no longer comes from the address buffer passed
+  to `recvfrom`/`recvmsg`, which made any TCP data look like a DNS answer
+  from a chosen server. UDP answers are read from the received packet
+  instead of the process's buffer, which another thread could rewrite.
+  DNS over TCP is still read from the process's buffer.
 - File scans never open special files for reading, cap reads at the
   opened length and publish no digest when a read fails.
 
@@ -106,6 +116,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   kept alive with their tmpfs mounts, which could lead to OOM kills on
   hosts running many short-lived jailed jobs.
 - Process tracking memory shrinks back after a fork storm.
+- DNS answers received over UDP with `recvmmsg`, io_uring, or `recvmsg`
+  and `recvfrom` (IPv6) on an unconnected socket are reported. A
+  `MSG_PEEK` followed by a read reports the answer once instead of twice.
 - Probes follow recent kernel changes (`io_uring` checked up to Linux 7.3,
   `security_task_alloc`, `vfs_unlink`).
 - On kernels 6.13 and later, the inode ctime reported by eBPF no longer
