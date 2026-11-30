@@ -93,12 +93,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so a same-size file with copied times no longer inherits previous
   results.
 - Files larger than 100 MB are not hashed or scanned with YARA.
-- `dns_query` events can no longer be forged by the monitored process.
-  The DNS server address no longer comes from the address buffer passed
-  to `recvfrom`/`recvmsg`, which made any TCP data look like a DNS answer
-  from a chosen server. UDP answers are read from the received packet
-  instead of the process's buffer, which another thread could rewrite.
-  DNS over TCP is still read from the process's buffer.
+- `dns_query` events over UDP can no longer be forged by the monitored
+  process. The DNS server address no longer comes from the address buffer
+  passed to `recvfrom`/`recvmsg`, which made any TCP data look like a DNS
+  answer from a chosen server. UDP answers are read from the received
+  packet instead of the process's buffer, which another thread could
+  rewrite. DNS over TCP is still read from the process's buffer, so its
+  answers can still be forged.
 - File scans never open special files for reading, cap reads at the
   opened length and publish no digest when a read fails.
 
