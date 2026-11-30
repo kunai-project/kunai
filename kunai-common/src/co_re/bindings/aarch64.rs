@@ -1775,6 +1775,48 @@ unsafe extern "C" {
     pub fn shim_sockaddr_in6_sin6_addr_exists(sockaddr_in6: *mut sockaddr_in6) -> bool;
 }
 #[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct iphdr {
+    pub saddr: __be32,
+}
+unsafe extern "C" {
+    pub fn shim_iphdr_saddr(iphdr: *mut iphdr) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_iphdr_saddr_user(iphdr: *mut iphdr) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_iphdr_saddr_exists(iphdr: *mut iphdr) -> bool;
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ipv6hdr {
+    pub saddr: in6_addr,
+}
+unsafe extern "C" {
+    pub fn shim_ipv6hdr_saddr(ipv6hdr: *mut ipv6hdr) -> *mut in6_addr;
+}
+unsafe extern "C" {
+    pub fn shim_ipv6hdr_saddr_user(ipv6hdr: *mut ipv6hdr) -> *mut in6_addr;
+}
+unsafe extern "C" {
+    pub fn shim_ipv6hdr_saddr_exists(ipv6hdr: *mut ipv6hdr) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct udphdr {
+    pub source: __be16,
+}
+unsafe extern "C" {
+    pub fn shim_udphdr_source(udphdr: *mut udphdr) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_udphdr_source_user(udphdr: *mut udphdr) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_udphdr_source_exists(udphdr: *mut udphdr) -> bool;
+}
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct sock_common {
     pub __bindgen_anon_1: sock_common__bindgen_ty_1,

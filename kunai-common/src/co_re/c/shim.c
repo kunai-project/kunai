@@ -749,6 +749,27 @@ SHIM(sockaddr_in6, sin6_family);
 SHIM(sockaddr_in6, sin6_port);
 SHIM_REF(sockaddr_in6, sin6_addr);
 
+struct iphdr
+{
+	__be32 saddr;
+} __attribute__((preserve_access_index));
+
+SHIM(iphdr, saddr);
+
+struct ipv6hdr
+{
+	struct in6_addr saddr;
+} __attribute__((preserve_access_index));
+
+SHIM_REF(ipv6hdr, saddr);
+
+struct udphdr
+{
+	__be16 source;
+} __attribute__((preserve_access_index));
+
+SHIM(udphdr, source);
+
 struct sock_common
 {
 	union {

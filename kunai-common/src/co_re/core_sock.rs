@@ -400,3 +400,24 @@ impl sockaddr_in6 {
     rust_shim_kernel_impl!(pub, sockaddr_in6, sin6_addr, in6_addr);
     rust_shim_user_impl!(pub, sockaddr_in6, sin6_addr, in6_addr);
 }
+
+#[allow(non_camel_case_types)]
+pub type iphdr = CoRe<bindings::iphdr>;
+
+impl iphdr {
+    rust_shim_kernel_impl!(pub, iphdr, saddr, u32);
+}
+
+#[allow(non_camel_case_types)]
+pub type ipv6hdr = CoRe<bindings::ipv6hdr>;
+
+impl ipv6hdr {
+    rust_shim_kernel_impl!(pub, ipv6hdr, saddr, in6_addr);
+}
+
+#[allow(non_camel_case_types)]
+pub type udphdr = CoRe<bindings::udphdr>;
+
+impl udphdr {
+    rust_shim_kernel_impl!(pub, udphdr, source, u16);
+}
