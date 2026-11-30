@@ -1,42 +1,46 @@
 use crate::co_re::core_read_kernel;
+use crate::co_re::iphdr;
+use crate::co_re::ipv6hdr;
+use crate::co_re::sk_buff;
 use crate::co_re::sock_common;
 use crate::co_re::sockaddr;
 use crate::co_re::sockaddr_in;
 use crate::co_re::sockaddr_in6;
+use crate::co_re::udphdr;
 use crate::consts::*;
 
 use super::{Error, SockAddr, SocketInfo};
 
+const ETH_P_IP: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86dd;
+
 impl SockAddr {
+    /// Source address of a received UDP packet, read from its IP and UDP headers.
     #[inline(always)]
-    pub unsafe fn from_sockaddr_user(sa: sockaddr) -> Result<Self, Error> {
+    pub unsafe fn src_from_udp_skb(skb: sk_buff) -> Result<Self, Error> {
         unsafe {
-            let sa_family = sa.sa_family_user().ok_or(Error::SaFamilyMissing)?;
+            let protocol = skb.protocol().ok_or(Error::SkbMemberMissing)?;
+            let ip_header = skb.network_header_ptr().ok_or(Error::SkbMemberMissing)?;
+            let udp_header = skb.transport_header_ptr().ok_or(Error::SkbMemberMissing)?;
 
-            match sa_family {
-                AF_INET => {
-                    let sa_in = sockaddr_in::from(sa);
+            let udp_header = udphdr::from_ptr(udp_header as *const _);
+            let port = udp_header.source().ok_or(Error::SkbHeaderRead)?.to_be();
 
-                    let addr = sa_in.s_addr_user().ok_or(Error::SaInAddrMissing)?.to_be();
-                    let port = sa_in.sin_port_user().ok_or(Error::SaInPortMissing)?.to_be();
-
+            match u16::from_be(protocol) {
+                ETH_P_IP => {
+                    let ip_header = iphdr::from_ptr(ip_header as *const _);
+                    let addr = ip_header.saddr().ok_or(Error::SkbHeaderRead)?.to_be();
                     Ok(SockAddr::new_v4_from_be(addr, port))
                 }
-                AF_INET6 => {
-                    let sa_in6 = sockaddr_in6::from(sa);
-
-                    let addr = sa_in6
-                        .sin6_addr_user()
+                ETH_P_IPV6 => {
+                    let ip_header = ipv6hdr::from_ptr(ip_header as *const _);
+                    let addr = ip_header
+                        .saddr()
                         .and_then(|in6| in6.addr32())
-                        .ok_or(Error::SaIn6AddrMissing)?;
-                    let port = sa_in6
-                        .sin6_port_user()
-                        .ok_or(Error::SaIn6PortMissing)?
-                        .to_be();
-
+                        .ok_or(Error::SkbHeaderRead)?;
                     Ok(SockAddr::new_v6_from_be(addr, port))
                 }
-                _ => Err(Error::UnsupportedSaFamily),
+                _ => Err(Error::UnsupportedSkbProtocol),
             }
         }
     }
