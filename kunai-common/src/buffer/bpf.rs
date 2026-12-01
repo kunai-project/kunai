@@ -1,4 +1,5 @@
-use core::cmp::min;
+use core::cmp::{max, min};
+use core::ffi::c_void;
 
 use crate::co_re::{bio_vec, iov_iter, iovec, page, sk_buff};
 use crate::utils::verifier_clamp;
@@ -103,6 +104,13 @@ impl<const N: usize> Buffer<N> {
                 return Err(Error::UnsupportedArch);
             };
 
+            self.append_kernel(data, len)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn append_kernel(&mut self, data: *const c_void, len: u32) -> Result<(), Error> {
+        unsafe {
             let size = min(self.space_left() as i64, len as i64);
 
             let dst_offset = verifier_clamp(self.len() as i64, 0, N as i64) as usize;
@@ -123,31 +131,49 @@ impl<const N: usize> Buffer<N> {
         }
     }
 
-    /// Reads the data of `skb` from `skb->data`: the head first, then up to
-    /// `MAX_FRAGS` page fragments. Packets chained in `frag_list` are not read.
+    /// Appends `len` bytes of `skb` starting `offset` bytes after `skb->data`:
+    /// from the head, then from up to `MAX_FRAGS` page fragments, so the
+    /// result is a contiguous prefix of the requested bytes. Packets chained
+    /// in `frag_list` are not read.
     #[inline(always)]
     pub unsafe fn fill_from_skb<const MAX_FRAGS: usize>(
         &mut self,
         skb: sk_buff,
+        offset: u32,
+        len: u32,
     ) -> Result<(), Error> {
         unsafe {
+            let end = offset.saturating_add(len);
             let data = skb.data().ok_or(Error::SkbMemberMissing)?;
             let headlen = skb.headlen().ok_or(Error::SkbMemberMissing)?;
-            self.read_kernel_at(data, headlen)?;
+            if offset < headlen {
+                let head_part = data.wrapping_add(offset as usize);
+                self.append_kernel(head_part as *const _, min(headlen, end) - offset)?;
+            }
 
             let shinfo = skb.shinfo().ok_or(Error::SkbMemberMissing)?;
             let nr_frags = shinfo.nr_frags().ok_or(Error::SkbMemberMissing)? as usize;
             let frags = shinfo.frags().ok_or(Error::SkbMemberMissing)?;
 
+            let mut frag_start = headlen;
             for i in 0..MAX_FRAGS {
-                if self.is_full() || i >= nr_frags {
+                if self.is_full() || i >= nr_frags || frag_start >= end {
                     break;
                 }
                 let frag = frags.get(i);
-                let page = frag.page().ok_or(Error::SkbFragMemberMissing)?;
-                let offset = frag.offset().ok_or(Error::SkbFragMemberMissing)?;
-                let len = frag.len().ok_or(Error::SkbFragMemberMissing)?;
-                self.append_page(page, offset, len)?;
+                let frag_len = frag.len().ok_or(Error::SkbFragMemberMissing)?;
+                let frag_end = frag_start.saturating_add(frag_len);
+                if frag_end > offset {
+                    let start = max(offset, frag_start);
+                    let page = frag.page().ok_or(Error::SkbFragMemberMissing)?;
+                    let page_offset = frag.offset().ok_or(Error::SkbFragMemberMissing)?;
+                    self.append_page(
+                        page,
+                        page_offset + (start - frag_start),
+                        min(frag_end, end) - start,
+                    )?;
+                }
+                frag_start = frag_end;
             }
 
             Ok(())
