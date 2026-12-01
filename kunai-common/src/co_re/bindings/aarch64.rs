@@ -1896,6 +1896,26 @@ pub struct sk_buff {
     pub end: ::core::ffi::c_uint,
     pub head: *mut ::core::ffi::c_uchar,
     pub data: *mut ::core::ffi::c_uchar,
+    pub sk: *mut sock,
+    pub cb: [::core::ffi::c_char; 48usize],
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_sk(sk_buff: *mut sk_buff) -> *mut sock;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_sk_user(sk_buff: *mut sk_buff) -> *mut sock;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_sk_exists(sk_buff: *mut sk_buff) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_cb(sk_buff: *mut sk_buff) -> *mut ::core::ffi::c_char;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_cb_user(sk_buff: *mut sk_buff) -> *mut ::core::ffi::c_char;
+}
+unsafe extern "C" {
+    pub fn shim_sk_buff_cb_exists(sk_buff: *mut sk_buff) -> bool;
 }
 unsafe extern "C" {
     pub fn shim_sk_buff_len(sk_buff: *mut sk_buff) -> ::core::ffi::c_uint;
@@ -2152,6 +2172,61 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn shim_sock_sk_receive_queue_exists(sock: *mut sock) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct tcp_skb_cb {
+    pub seq: __u32,
+    pub tcp_flags: __u16,
+}
+unsafe extern "C" {
+    pub fn shim_tcp_skb_cb_seq(tcp_skb_cb: *mut tcp_skb_cb) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_skb_cb_seq_user(tcp_skb_cb: *mut tcp_skb_cb) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_skb_cb_seq_exists(tcp_skb_cb: *mut tcp_skb_cb) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_skb_cb_tcp_flags(tcp_skb_cb: *mut tcp_skb_cb) -> ::core::ffi::c_ushort;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_skb_cb_tcp_flags_exists(tcp_skb_cb: *mut tcp_skb_cb) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct tcp_sock {
+    pub copied_seq: __u32,
+    pub rcv_nxt: __u32,
+    pub bytes_received: __u64,
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_copied_seq(tcp_sock: *mut tcp_sock) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_copied_seq_user(tcp_sock: *mut tcp_sock) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_copied_seq_exists(tcp_sock: *mut tcp_sock) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_rcv_nxt(tcp_sock: *mut tcp_sock) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_rcv_nxt_user(tcp_sock: *mut tcp_sock) -> ::core::ffi::c_uint;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_rcv_nxt_exists(tcp_sock: *mut tcp_sock) -> bool;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_bytes_received(tcp_sock: *mut tcp_sock) -> ::core::ffi::c_ulonglong;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_bytes_received_user(tcp_sock: *mut tcp_sock) -> ::core::ffi::c_ulonglong;
+}
+unsafe extern "C" {
+    pub fn shim_tcp_sock_bytes_received_exists(tcp_sock: *mut tcp_sock) -> bool;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

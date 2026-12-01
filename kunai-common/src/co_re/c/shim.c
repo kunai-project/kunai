@@ -804,8 +804,12 @@ struct sk_buff
 	unsigned int end;
 	unsigned char *head;
 	unsigned char *data;
+	struct sock *sk;
+	char cb[48];
 } __attribute__((preserve_access_index));
 
+SHIM(sk_buff, sk);
+ARRAY_SHIM(sk_buff, cb);
 SHIM(sk_buff, len);
 SHIM(sk_buff, data_len);
 SHIM(sk_buff, transport_header);
@@ -884,6 +888,28 @@ SHIM_REF(sock, __sk_common);
 SHIM(sock, sk_protocol);
 SHIM_BITFIELD(sock, sk_type);
 SHIM_REF(sock, sk_receive_queue)
+
+// TCP_SKB_CB(skb), stored in skb->cb
+struct tcp_skb_cb
+{
+	__u32 seq;
+	// a __u8 before 6.15, read with the field size of the running kernel
+	__u16 tcp_flags;
+} __attribute__((preserve_access_index));
+
+SHIM(tcp_skb_cb, seq);
+SHIM_BITFIELD(tcp_skb_cb, tcp_flags);
+
+struct tcp_sock
+{
+	__u32 copied_seq;
+	__u32 rcv_nxt;
+	__u64 bytes_received;
+} __attribute__((preserve_access_index));
+
+SHIM(tcp_sock, copied_seq);
+SHIM(tcp_sock, rcv_nxt);
+SHIM(tcp_sock, bytes_received);
 
 struct socket
 {
