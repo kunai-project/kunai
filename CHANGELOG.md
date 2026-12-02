@@ -40,7 +40,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `to_string_lossy` is renamed `escaped` and `to_argv` returns
   `Vec<String>`. `get_clk_tck` returns `u64` and fails on a `CLK_TCK`
   outside `1..=NS_PER_SEC`; `KeyError::InvalidClkTck` is removed, such a
-  value is reported as `KeyError::Io`.
+  value is reported as `KeyError::Io`. `DnsQueryData::packet_data` and
+  `DnsQueryData::tcp_header` are removed; parse a DNS message with
+  `domain_responses(&[u8])`.
 - Building from source: `xtask` and its aliases (`xrun`, `xbuild`,
   `xrelease`) are removed in favour of standard `cargo` commands.
 
@@ -93,13 +95,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   so a same-size file with copied times no longer inherits previous
   results.
 - Files larger than 100 MB are not hashed or scanned with YARA.
-- `dns_query` events over UDP can no longer be forged by the monitored
-  process. The DNS server address no longer comes from the address buffer
-  passed to `recvfrom`/`recvmsg`, which made any TCP data look like a DNS
-  answer from a chosen server. UDP answers are read from the received
-  packet instead of the process's buffer, which another thread could
-  rewrite. DNS over TCP is still read from the process's buffer, so its
-  answers can still be forged.
+- `dns_query` events can no longer be forged by the monitored process. The
+  DNS server address no longer comes from the address buffer passed to
+  `recvfrom`/`recvmsg`, which made any TCP data look like a DNS answer
+  from a chosen server. UDP and TCP answers are read from the received
+  packets instead of the process's buffer, which another thread could
+  rewrite.
 - File scans never open special files for reading, cap reads at the
   opened length and publish no digest when a read fails.
 - eBPF probes reject a file descriptor equal to the size of the task's fd
@@ -122,6 +123,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - DNS answers received over UDP with `recvmmsg`, io_uring, or `recvmsg`
   and `recvfrom` (IPv6) on an unconnected socket are reported. A
   `MSG_PEEK` followed by a read reports the answer once instead of twice.
+- DNS answers received over TCP are reported whatever the way the process
+  reads them: glibc reading the length prefix and the message separately,
+  or a single read returning several messages.
 - Probes follow recent kernel changes (`io_uring` checked up to Linux 7.3,
   `security_task_alloc`, `vfs_unlink`).
 - On kernels 6.13 and later, the inode ctime reported by eBPF no longer
