@@ -17,6 +17,8 @@ pub mod events;
 pub mod info;
 pub mod ioc;
 pub mod kallsyms;
+pub mod tcp_dns;
+pub mod tcp_stream;
 pub mod util;
 pub mod yara;
 

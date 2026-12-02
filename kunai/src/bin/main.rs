@@ -31,10 +31,12 @@ use kunai::util::{
     md5_data, setrlimit, sha1_data, sha256_data, sha512_data,
 };
 
+use kunai::tcp_dns::{DnsMessage, TcpDnsStreams};
 use kunai::yara::{Scanner, SourceCode};
 use kunai::{cache, util};
 use kunai_common::bpf_events::{
-    self, DomainResponse, EbpfEvent, MAX_BPF_EVENT_SIZE, PrctlOption, Signal, TaskInfo, Type,
+    self, DomainResponse, EbpfEvent, MAX_BPF_EVENT_SIZE, PrctlOption, Signal, TaskInfo,
+    TcpChunkEvent, Type, domain_responses,
 };
 use kunai_common::config::Filter;
 use kunai_common::consts::PF_KTHREAD;
@@ -677,19 +679,21 @@ impl Processes {
     fn dns_query_events<'src>(
         &'src self,
         info: &'src StdEventInfo,
-        bpf_data: bpf_events::DnsQueryData,
+        socket: kunai_common::net::SocketInfo,
+        src: kunai_common::net::SockAddr,
+        server: kunai_common::net::SockAddr,
         responses: Vec<DomainResponse>,
     ) -> Vec<UserEvent<'src, DnsQueryData<'src>>> {
         let mut out = vec![];
         let (exe, command_line) = self.get_exe_and_command_line(info);
 
-        let src: SockAddr = bpf_data.src.into();
-        let dst: SockAddr = bpf_data.dst.into();
-        let si = SocketInfo::from(bpf_data.socket);
+        let src: SockAddr = src.into();
+        let dst: SockAddr = server.into();
+        let si = SocketInfo::from(socket);
 
         let community_id = Flow::new(
             // this is valid to cast as a u8
-            Protocol::from(bpf_data.socket.proto as u8),
+            Protocol::from(socket.proto as u8),
             src.ip,
             src.port,
             dst.ip,
@@ -896,6 +900,7 @@ struct EventConsumer<'s> {
     random: u32,
     table: ProcessTable,
     exited_tasks: u64,
+    tcp_dns_streams: TcpDnsStreams,
     sink: EventSink<'s>,
 }
 
@@ -1242,6 +1247,7 @@ impl EventConsumer<'_> {
             random: util::getrandom::<u32>()?,
             table: ProcessTable::with_capacity(512),
             exited_tasks: 0,
+            tcp_dns_streams: TcpDnsStreams::default(),
             sink: EventSink {
                 config,
                 json_buf: Vec::new(),
@@ -1748,6 +1754,53 @@ impl EventConsumer<'_> {
                     self.update_resolved(ip, &r.qname, info);
                 }
             }
+        }
+    }
+
+    fn handle_dns_responses(
+        &mut self,
+        info: &StdEventInfo,
+        socket: kunai_common::net::SocketInfo,
+        src: kunai_common::net::SockAddr,
+        server: kunai_common::net::SockAddr,
+        responses: Vec<DomainResponse>,
+    ) {
+        self.update_dns_resolved(info, &responses);
+        for e in self
+            .table
+            .processes
+            .dns_query_events(info, socket, src, server, responses)
+            .iter_mut()
+        {
+            self.sink.scan_and_print(e);
+        }
+    }
+
+    fn handle_tcp_chunk(&mut self, e: &TcpChunkEvent) {
+        if !self.filter.is_enabled(Type::DnsQuery) {
+            return;
+        }
+
+        let mut std_info = self.build_std_event_info(e.info);
+        std_info.override_type(Type::DnsQuery);
+
+        for message in self.tcp_dns_streams.push(&e.data) {
+            let DnsMessage::Complete(message) = message else {
+                debug!("truncated DNS answer over TCP from {:?}", e.data.dst);
+                continue;
+            };
+            let responses = match domain_responses(&message) {
+                Ok(responses) => responses,
+                Err(err) => {
+                    debug!(
+                        "failed to parse DNS answer over TCP from {:?}: {err}",
+                        e.data.dst
+                    );
+                    continue;
+                }
+            };
+            let chunk = &e.data;
+            self.handle_dns_responses(&std_info, chunk.socket, chunk.src, chunk.dst, responses);
         }
     }
 
@@ -2324,17 +2377,21 @@ impl EventConsumer<'_> {
             EbpfEvent::DnsQuery(e) => {
                 let std_info = self.build_std_event_info(e.info);
                 // force typing here because of RA not detecting it properly
-                let responses: Vec<DomainResponse> = e.data.domain_responses().unwrap_or_default();
-                self.update_dns_resolved(&std_info, &responses);
-                for e in self
-                    .table
-                    .processes
-                    .dns_query_events(&std_info, e.data, responses)
-                    .iter_mut()
-                {
-                    self.sink.scan_and_print(e);
-                }
+                let responses: Vec<DomainResponse> = match e.data.domain_responses() {
+                    Ok(responses) => responses,
+                    Err(err) => {
+                        debug!(
+                            "failed to parse DNS answer over UDP from {:?} ({:?}): {err}",
+                            e.data.dst, e.data.error
+                        );
+                        vec![]
+                    }
+                };
+                let udp = &e.data;
+                self.handle_dns_responses(&std_info, udp.socket, udp.src, udp.dst, responses);
             }
+
+            EbpfEvent::TcpChunk(e) => self.handle_tcp_chunk(&e),
 
             EbpfEvent::SendEntropy(e) => {
                 let std_info = self.build_std_event_info(e.info);
@@ -3520,6 +3577,7 @@ impl TryFrom<serde_json::Value> for ReplayEvent {
             | Type::EndConfigurable
             | Type::SyscoreResume
             | Type::UserNsMap
+            | Type::TcpChunk
             | Type::Max => Err(anyhow!("event type={t} not handled")),
         }
     }
@@ -4382,6 +4440,7 @@ mod tests {
             random: 0,
             table: ProcessTable::default(),
             exited_tasks: 0,
+            tcp_dns_streams: TcpDnsStreams::default(),
             sink: EventSink {
                 config: Config::default(),
                 json_buf: Vec::new(),
@@ -4853,6 +4912,58 @@ mod tests {
         let json = printed_json(&mut consumer, connect_event(app));
 
         assert_eq!(json["data"]["dst"]["hostname"], "?");
+    }
+
+    /// DNS answer with one A record for `name`.
+    fn dns_answer(name: &str, ip: std::net::Ipv4Addr) -> Vec<u8> {
+        // id, flags (standard response), 1 question, 1 answer
+        let mut message = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        for label in name.split('.') {
+            message.push(label.len() as u8);
+            message.extend_from_slice(label.as_bytes());
+        }
+        // end of name, type A, class IN
+        message.extend_from_slice(&[0, 0, 1, 0, 1]);
+        // pointer to the question name, type A, class IN, ttl 60, 4 bytes
+        message.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        message.extend_from_slice(&ip.octets());
+        message
+    }
+
+    fn tcp_chunk_event(task: TaskInfo, stream_offset: u64, data: &[u8]) -> EbpfEvent {
+        let resolver = std::net::Ipv4Addr::new(192, 0, 2, 53);
+        EbpfEvent::TcpChunk(Box::new(bpf_events::Event {
+            info: bpf_events::EventInfo {
+                etype: Type::TcpChunk,
+                process: task,
+                ..Default::default()
+            },
+            data: bpf_events::TcpChunk {
+                dst: kunai_common::net::SockAddr::new_v4_from_be(u32::from(resolver), 53),
+                stream_offset,
+                copied_len: data.len() as u32,
+                data: kunai_common::buffer::Buffer::from_bytes(data),
+                ..Default::default()
+            },
+        }))
+    }
+
+    #[test]
+    fn dns_answer_over_tcp_is_printed_as_dns_query() {
+        let mut consumer = event_consumer();
+        let app = tracked_process(&mut consumer, 200, TaskInfo::default());
+        let answer = dns_answer("tcp.example", RESOLVED_IP);
+        let length_prefix = (answer.len() as u16).to_be_bytes();
+
+        consumer.handle_event(tcp_chunk_event(app, 0, &length_prefix));
+        let json = printed_json(&mut consumer, tcp_chunk_event(app, 2, &answer));
+
+        assert_eq!(json["info"]["event"]["name"], "dns_query");
+        assert_eq!(json["data"]["query"], "tcp.example");
+        assert_eq!(
+            json["data"]["response"],
+            serde_json::json!([RESOLVED_IP.to_string()])
+        );
     }
 
     #[test]

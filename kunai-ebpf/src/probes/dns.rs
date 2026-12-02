@@ -1,20 +1,13 @@
 use super::*;
-use aya_ebpf::{
-    EbpfContext,
-    cty::{c_int, c_void, size_t},
-    programs::{ProbeContext, RetProbeContext},
-};
+use aya_ebpf::{cty::c_int, programs::ProbeContext};
 
-use kunai_common::{
-    co_re::task_struct,
-    kprobe::ProbeFn,
-    net::{IpProto, SaFamily, SockAddr, SocketInfo},
-};
+use kunai_common::net::{IpProto, SaFamily, SockAddr, SocketInfo};
 
 const DNS_HEADER_SIZE: usize = 12;
 const DNS_PORT: u16 = 53;
 // DNS_MAX_PACKET_SIZE bytes fit in a few page fragments
 const SKB_FRAGS_READ: usize = 4;
+const TCPHDR_SYN: u16 = 0x02;
 
 #[inline(always)]
 unsafe fn init_dns_event(
@@ -56,6 +49,8 @@ pub fn net_dns_skb_consume_udp(ctx: ProbeContext) -> u32 {
 // from the kernel's packet, not from memory the task can rewrite.
 unsafe fn try_skb_consume_udp(ctx: &ProbeContext) -> ProbeResult<()> {
     unsafe {
+        if_disabled_return!(Type::DnsQuery, ());
+
         let sock = co_re::sock::from_ptr(kprobe_arg!(ctx, 0)?);
         let skb = co_re::sk_buff::from_ptr(kprobe_arg!(ctx, 1)?);
         let len: c_int = kprobe_arg!(ctx, 2)?;
@@ -79,7 +74,10 @@ unsafe fn try_skb_consume_udp(ctx: &ProbeContext) -> ProbeResult<()> {
         let event = alloc::alloc_zero::<DnsQueryEvent>()?;
 
         init_dns_event(event, sock, server)?;
-        event.data.data.fill_from_skb::<SKB_FRAGS_READ>(skb)?;
+        event
+            .data
+            .data
+            .fill_from_skb::<SKB_FRAGS_READ>(skb, 0, skb_len)?;
         if event.data.data.len() < skb_len as usize {
             event.data.error = DnsError::TruncatedData;
         }
@@ -90,335 +88,98 @@ unsafe fn try_skb_consume_udp(ctx: &ProbeContext) -> ProbeResult<()> {
     }
 }
 
-/// Returns the socket of `file` if it is a TCP socket connected to a DNS server port.
+/// Returns true if `sock` is a TCP socket connected to a DNS server port.
 #[inline(always)]
-unsafe fn tcp_dns_sock(file: co_re::file) -> ProbeResult<Option<co_re::sock>> {
+unsafe fn is_tcp_dns_sock(sock: co_re::sock) -> ProbeResult<bool> {
     unsafe {
-        if !file.is_sock().unwrap_or(false) {
-            return Ok(None);
-        }
-
-        let socket = co_re::socket::from_ptr(core_read_kernel!(file, private_data)? as *const _);
-        let sock = core_read_kernel!(socket, sk)?;
         let si = SocketInfo::try_from(sock)?;
-
         let is_inet = si.is_family(SaFamily::AF_INET) || si.is_family(SaFamily::AF_INET6);
         if !is_inet || si.proto != IpProto::TCP as u16 {
-            return Ok(None);
+            return Ok(false);
         }
 
         let sk_common = core_read_kernel!(sock, sk_common)?;
-        let dst = SockAddr::dst_from_sock_common(sk_common)?;
-        if dst.port() != DNS_PORT {
-            return Ok(None);
-        }
-
-        Ok(Some(sock))
+        let peer = SockAddr::dst_from_sock_common(sk_common)?;
+        Ok(peer.port() == DNS_PORT)
     }
 }
 
-// The server is the socket peer, set by the kernel. The payload is still read
-// from the user buffer, so another thread of the task can rewrite it.
-#[inline(always)]
-unsafe fn tcp_dns_event<C: EbpfContext>(
-    ctx: &C,
-    file: co_re::file,
-    ubuf: *const c_void,
-    size: usize,
-    tcp_header: bool,
-) -> ProbeResult<()> {
+/// match-proto:v5.0:net/core/datagram.c:int skb_copy_datagram_iter(const struct sk_buff *skb, int offset, struct iov_iter *to, int len)
+/// match-proto:latest:net/core/datagram.c:int skb_copy_datagram_iter(const struct sk_buff *skb, int offset, struct iov_iter *to, int len)
+#[kprobe(function = "skb_copy_datagram_iter")]
+pub fn net_dns_skb_copy_datagram_iter(ctx: ProbeContext) -> u32 {
+    if is_current_loader_task() {
+        return errors::BPF_PROG_SUCCESS;
+    }
+
+    match unsafe { try_skb_copy_datagram_iter(&ctx) } {
+        Ok(_) => errors::BPF_PROG_SUCCESS,
+        Err(s) => {
+            error!(&ctx, s);
+            errors::BPF_PROG_FAILURE
+        }
+    }
+}
+
+// tcp_recvmsg copies each received chunk with skb_copy_datagram_iter, in the
+// receiving task and under the socket lock. The bytes come from the kernel's
+// packet, not from the process's buffer, and userland rebuilds the DNS
+// messages from the stream offsets.
+unsafe fn try_skb_copy_datagram_iter(ctx: &ProbeContext) -> ProbeResult<()> {
     unsafe {
-        if size < DNS_HEADER_SIZE || ubuf.is_null() {
+        if_disabled_return!(Type::DnsQuery, ());
+
+        let skb = co_re::sk_buff::from_ptr(kprobe_arg!(ctx, 0)?);
+        let offset: c_int = kprobe_arg!(ctx, 1)?;
+        let len: c_int = kprobe_arg!(ctx, 3)?;
+        if len <= 0 || offset < 0 {
             return Ok(());
         }
 
-        // checked again because the fd may point to another file than at syscall entry
-        let Some(sock) = tcp_dns_sock(file)? else {
+        let sock = core_read_kernel!(skb, sk)?;
+        if sock.is_null() || !is_tcp_dns_sock(sock)? {
             return Ok(());
-        };
+        }
 
-        let sk_common = core_read_kernel!(sock, sk_common)?;
-        let server = SockAddr::dst_from_sock_common(sk_common)?;
+        // same computation as tcp_recvmsg, where a SYN takes one sequence number
+        let cb = core_read_kernel!(skb, tcp_cb)?;
+        let seq = core_read_kernel!(cb, seq)?;
+        let is_syn = core_read_kernel!(cb, tcp_flags)? & TCPHDR_SYN != 0;
+        let position = seq.wrapping_add(offset as u32).wrapping_add(is_syn as u32);
+
+        // only the receive queue is read at copied_seq: this excludes the error
+        // queue (copies of sent data), the send queue (repair mode), kTLS and
+        // peeks at an offset
+        let tcp = sock.as_tcp_sock();
+        if core_read_kernel!(tcp, copied_seq)? != position {
+            return Ok(());
+        }
+
+        // rcv_nxt and bytes_received move together, their difference is the
+        // sequence number of the first byte of the connection
+        let rcv_nxt = core_read_kernel!(tcp, rcv_nxt)?;
+        let bytes_received = core_read_kernel!(tcp, bytes_received)?;
 
         alloc::init()?;
-        let event = alloc::alloc_zero::<DnsQueryEvent>()?;
+        let event = alloc::alloc_zero::<TcpChunkEvent>()?;
+        event.init_from_current_task(Type::TcpChunk)?;
 
-        init_dns_event(event, sock, server)?;
-        event.data.tcp_header = tcp_header;
-        event.data.data.read_user_at(ubuf, size as u32)?;
+        let sk_common = core_read_kernel!(sock, sk_common)?;
+        event.data.socket = SocketInfo::try_from(sock)?;
+        event.data.src = SockAddr::src_from_sock_common(sk_common)?;
+        event.data.dst = SockAddr::dst_from_sock_common(sk_common)?;
+        event.data.sock_id = sock.as_ptr() as u64;
+        event.data.stream_start = rcv_nxt.wrapping_sub(bytes_received as u32);
+        event.data.stream_offset =
+            bytes_received.wrapping_sub(rcv_nxt.wrapping_sub(position) as u64);
+        event.data.copied_len = len as u32;
+        event
+            .data
+            .data
+            .fill_from_skb::<SKB_FRAGS_READ>(skb, offset as u32, len as u32)?;
 
         pipe_event(ctx, event);
 
         Ok(())
-    }
-}
-
-/// match-proto:v5.0:fs/read_write.c:ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
-/// match-proto:latest:fs/read_write.c:ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
-#[kprobe(function = "vfs_read")]
-pub fn net_dns_enter_vfs_read(ctx: ProbeContext) -> u32 {
-    if is_current_loader_task() {
-        return errors::BPF_PROG_SUCCESS;
-    }
-
-    match unsafe { try_enter_vfs_read(&ctx) } {
-        Ok(_) => errors::BPF_PROG_SUCCESS,
-        Err(s) => {
-            error!(&ctx, s);
-            errors::BPF_PROG_FAILURE
-        }
-    }
-}
-
-// many vfs_read ar happening (not only on sockets) so this function
-// aims at filtering as much as we can to save only interesting contexts
-unsafe fn try_enter_vfs_read(ctx: &ProbeContext) -> ProbeResult<()> {
-    unsafe {
-        let file = co_re::file::from_ptr(kprobe_arg!(ctx, 0)?);
-        let ubuf: *const u8 = kprobe_arg!(ctx, 1)?;
-        let count: size_t = kprobe_arg!(ctx, 2)?;
-
-        if ubuf.is_null() || count == 0 || tcp_dns_sock(file)?.is_none() {
-            return Ok(());
-        }
-
-        // we report saving error as we are going to
-        // miss entries later if that is the case
-        ProbeFn::dns_vfs_read.save_ctx(ctx)?;
-
-        Ok(())
-    }
-}
-
-/// match-proto:v5.0:fs/read_write.c:ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
-/// match-proto:latest:fs/read_write.c:ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
-#[kretprobe(function = "vfs_read")]
-pub fn net_dns_exit_vfs_read(ctx: RetProbeContext) -> u32 {
-    if is_current_loader_task() {
-        return errors::BPF_PROG_SUCCESS;
-    }
-
-    let rc = match unsafe { try_exit_vfs_read(&ctx) } {
-        Ok(_) => errors::BPF_PROG_SUCCESS,
-        Err(s) => {
-            error!(&ctx, s);
-            errors::BPF_PROG_FAILURE
-        }
-    };
-    // we cleanup saved entry context
-    ignore_result!(unsafe { ProbeFn::dns_vfs_read.clean_ctx() });
-    rc
-}
-
-unsafe fn try_exit_vfs_read(ctx: &RetProbeContext) -> ProbeResult<()> {
-    unsafe {
-        // we restore entry context
-        let saved_ctx = match ProbeFn::dns_vfs_read.restore_ctx() {
-            Ok(ctx) => ctx.probe_context(),
-            _ => return Ok(()),
-        };
-
-        // rc is also the size of the data read
-        let rc: c_int = ctx.ret();
-        if rc <= 0 {
-            return Ok(());
-        }
-
-        let file = co_re::file::from_ptr(kprobe_arg!(&saved_ctx, 0)?);
-        let ubuf: *const c_void = kprobe_arg!(&saved_ctx, 1)?;
-
-        if file.is_null() {
-            return Err(ProbeError::NullPointer);
-        }
-
-        tcp_dns_event(ctx, file, ubuf, rc as usize, true)
-    }
-}
-
-/// match-proto:v5.0:net/socket.c:int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags, struct sockaddr __user *addr, int __user *addr_len)
-/// match-proto:latest:net/socket.c:int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags, struct sockaddr __user *addr, int __user *addr_len)
-#[kprobe(function = "__sys_recvfrom")]
-pub fn net_dns_enter_sys_recvfrom(ctx: ProbeContext) -> u32 {
-    if is_current_loader_task() {
-        return errors::BPF_PROG_SUCCESS;
-    }
-
-    match unsafe { try_enter_sys_recvfrom(&ctx) } {
-        Ok(_) => errors::BPF_PROG_SUCCESS,
-        Err(s) => {
-            error!(&ctx, s);
-            errors::BPF_PROG_FAILURE
-        }
-    }
-}
-
-unsafe fn try_enter_sys_recvfrom(ctx: &ProbeContext) -> ProbeResult<()> {
-    unsafe {
-        let fd: c_int = kprobe_arg!(ctx, 0)?;
-        let ubuf: *const u8 = kprobe_arg!(ctx, 1)?;
-
-        let file = task_struct::current()
-            .get_fd(fd)
-            .ok_or(ProbeError::FileNotFound)?;
-
-        if file.is_null() {
-            return Err(ProbeError::NullPointer);
-        }
-
-        if ubuf.is_null() || tcp_dns_sock(file)?.is_none() {
-            return Ok(());
-        }
-
-        ProbeFn::dns_sys_recv_from.save_ctx(ctx)?;
-
-        Ok(())
-    }
-}
-
-/// match-proto:v5.0:net/socket.c:int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags, struct sockaddr __user *addr, int __user *addr_len)
-/// match-proto:latest:net/socket.c:int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags, struct sockaddr __user *addr, int __user *addr_len)
-#[kretprobe(function = "__sys_recvfrom")]
-pub fn net_dns_exit_sys_recvfrom(ctx: RetProbeContext) -> u32 {
-    if is_current_loader_task() {
-        return errors::BPF_PROG_SUCCESS;
-    }
-
-    let rc = match unsafe { try_exit_sys_recvfrom(&ctx) } {
-        Ok(_) => errors::BPF_PROG_SUCCESS,
-        Err(s) => {
-            error!(&ctx, s);
-            errors::BPF_PROG_FAILURE
-        }
-    };
-    ignore_result!(unsafe { ProbeFn::dns_sys_recv_from.clean_ctx() });
-    rc
-}
-
-#[inline(always)]
-unsafe fn try_exit_sys_recvfrom(exit_ctx: &RetProbeContext) -> ProbeResult<()> {
-    unsafe {
-        // we restore entry context
-        let ent_probe_ctx = match ProbeFn::dns_sys_recv_from.restore_ctx() {
-            Ok(ctx) => ctx.probe_context(),
-            _ => return Ok(()),
-        };
-
-        // rc is also the size of the data read
-        let rc: c_int = exit_ctx.ret();
-        if rc <= 0 {
-            return Ok(());
-        }
-
-        let fd: c_int = kprobe_arg!(ent_probe_ctx, 0)?;
-        let ubuf: *const c_void = kprobe_arg!(ent_probe_ctx, 1)?;
-
-        let file = task_struct::current()
-            .get_fd(fd)
-            .ok_or(ProbeError::FileNotFound)?;
-
-        if file.is_null() {
-            return Err(ProbeError::NullPointer);
-        }
-
-        tcp_dns_event(exit_ctx, file, ubuf, rc as usize, false)
-    }
-}
-
-/// match-proto:v5.0:net/socket.c:long __sys_recvmsg(int fd, struct user_msghdr __user *msg, unsigned int flags, bool forbid_cmsg_compat)
-/// match-proto:latest:net/socket.c:long __sys_recvmsg(int fd, struct user_msghdr __user *msg, unsigned int flags, bool forbid_cmsg_compat)
-#[kprobe(function = "__sys_recvmsg")]
-pub fn net_dns_enter_sys_recvmsg(ctx: ProbeContext) -> u32 {
-    if is_current_loader_task() {
-        return errors::BPF_PROG_SUCCESS;
-    }
-
-    match unsafe { try_enter_sys_recvmsg(&ctx) } {
-        Ok(_) => errors::BPF_PROG_SUCCESS,
-        Err(s) => {
-            error!(&ctx, s);
-            errors::BPF_PROG_FAILURE
-        }
-    }
-}
-
-unsafe fn try_enter_sys_recvmsg(ctx: &ProbeContext) -> ProbeResult<()> {
-    unsafe {
-        let fd: c_int = kprobe_arg!(ctx, 0)?;
-
-        // here getting file from FdMap always fails
-        // so we need to lookup task_struct's files->fd_array
-        let file = task_struct::current()
-            .get_fd(fd)
-            .ok_or(ProbeError::FileNotFound)?;
-
-        // file should not be null
-        if file.is_null() {
-            return Err(ProbeError::NullPointer);
-        }
-
-        if tcp_dns_sock(file)?.is_none() {
-            return Ok(());
-        }
-
-        // we save context
-        ProbeFn::net_dns_sys_recvmsg.save_ctx(ctx)?;
-
-        Ok(())
-    }
-}
-
-/// match-proto:v5.0:net/socket.c:long __sys_recvmsg(int fd, struct user_msghdr __user *msg, unsigned int flags, bool forbid_cmsg_compat)
-/// match-proto:latest:net/socket.c:long __sys_recvmsg(int fd, struct user_msghdr __user *msg, unsigned int flags, bool forbid_cmsg_compat)
-#[kretprobe(function = "__sys_recvmsg")]
-pub fn net_dns_exit_sys_recvmsg(ctx: RetProbeContext) -> u32 {
-    if is_current_loader_task() {
-        return errors::BPF_PROG_SUCCESS;
-    }
-
-    let rc = match unsafe { try_exit_recvmsg(&ctx) } {
-        Ok(_) => errors::BPF_PROG_SUCCESS,
-        Err(s) => {
-            error!(&ctx, s);
-            errors::BPF_PROG_FAILURE
-        }
-    };
-    // we cleanup saved entry context
-    ignore_result!(unsafe { ProbeFn::net_dns_sys_recvmsg.clean_ctx() });
-    rc
-}
-
-#[inline(always)]
-unsafe fn try_exit_recvmsg(exit_ctx: &RetProbeContext) -> ProbeResult<()> {
-    unsafe {
-        // we restore saved context
-        let saved_ctx = match ProbeFn::net_dns_sys_recvmsg.restore_ctx() {
-            Ok(ctx) => ctx.probe_context(),
-            _ => return Ok(()),
-        };
-
-        // rc is also the size of the data read
-        let rc: c_int = exit_ctx.ret();
-        if rc <= 0 {
-            return Ok(());
-        }
-
-        let fd: c_int = kprobe_arg!(saved_ctx, 0)?;
-
-        let file = task_struct::current()
-            .get_fd(fd)
-            .ok_or(ProbeError::FileNotFound)?;
-
-        // File may be null here. We initially returned an error but it
-        // occurred too frequently. Since dns_query events work correctly
-        // with null file, we now return Ok. Traffic causing null file is
-        // likely unrelated to DNS. Note: we cannot verify traffic type.
-        if file.is_null() {
-            return Ok(());
-        }
-
-        let msg = co_re::user_msghdr::from_ptr(kprobe_arg!(saved_ctx, 1)?);
-        let ubuf = core_read_user!(msg, msg_iov, iov_base)?;
-
-        tcp_dns_event(exit_ctx, file, ubuf, rc as usize, false)
     }
 }
