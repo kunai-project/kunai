@@ -10,6 +10,10 @@ use std::collections::VecDeque;
 
 use kunai_common::bpf_events::TcpChunk;
 
+// adjacent segments are merged, so only holes add segments: a real stream has
+// a few, many more means a process alternating reads and skips to bloat memory
+const MAX_SEGMENTS: usize = 64;
+
 #[derive(Debug, PartialEq)]
 pub enum Received {
     Bytes(Vec<u8>),
@@ -39,12 +43,23 @@ impl Segment {
             Segment::Missing(missing) => *missing -= count,
         }
     }
+
+    /// Appends `other` if it is of the same kind, returns false otherwise.
+    fn merge(&mut self, other: &Segment) -> bool {
+        match (self, other) {
+            (Segment::Bytes(bytes), Segment::Bytes(more)) => bytes.extend_from_slice(more),
+            (Segment::Missing(count), Segment::Missing(more)) => *count += more,
+            _ => return false,
+        }
+        true
+    }
 }
 
 #[derive(Default)]
 pub struct BpfTcpStream {
     next_offset: u64,
     segments: VecDeque<Segment>,
+    queued_len: u64,
     to_discard: u64,
     is_broken: bool,
 }
@@ -79,13 +94,26 @@ impl BpfTcpStream {
 
         self.queue(Segment::Bytes(new_bytes.to_vec()));
         self.queue(Segment::Missing(uncaptured));
+
+        if self.segments.len() > MAX_SEGMENTS {
+            self.give_up();
+        }
     }
 
     fn queue(&mut self, mut segment: Segment) {
         let dropped = self.to_discard.min(segment.len());
         segment.drop_front(dropped);
         self.to_discard -= dropped;
-        if segment.len() > 0 {
+        if segment.len() == 0 {
+            return;
+        }
+
+        self.queued_len += segment.len();
+        let is_merged = self
+            .segments
+            .back_mut()
+            .is_some_and(|back| back.merge(&segment));
+        if !is_merged {
             self.segments.push_back(segment);
         }
     }
@@ -118,7 +146,7 @@ impl BpfTcpStream {
 
     /// Number of queued bytes, captured or not.
     pub fn queued_len(&self) -> u64 {
-        self.segments.iter().map(Segment::len).sum()
+        self.queued_len
     }
 
     /// Removes the first `count` queued bytes, `None` and nothing removed
@@ -128,6 +156,7 @@ impl BpfTcpStream {
         if matches!(self.segments.front(), Some(front @ Segment::Bytes(_)) if front.len() == count)
             && let Some(Segment::Bytes(bytes)) = self.segments.pop_front()
         {
+            self.queued_len -= count;
             return Some(Received::Bytes(bytes));
         }
 
@@ -146,6 +175,7 @@ impl BpfTcpStream {
             let dropped = left.min(front.len());
             front.drop_front(dropped);
             left -= dropped;
+            self.queued_len -= dropped;
             if front.len() == 0 {
                 self.segments.pop_front();
             }
@@ -157,6 +187,7 @@ impl BpfTcpStream {
     pub fn give_up(&mut self) {
         self.is_broken = true;
         self.segments = VecDeque::new();
+        self.queued_len = 0;
         self.to_discard = 0;
     }
 
@@ -384,5 +415,43 @@ mod tests {
         assert_eq!(stream.queued_len(), 0);
         stream.push(&chunk(2, b"cd"));
         assert_eq!(stream.peek_exact(1), None);
+    }
+
+    #[test]
+    fn one_byte_chunks_are_merged() {
+        const ONE_BYTE_READS: u64 = 4096;
+        let mut stream = BpfTcpStream::default();
+        for offset in 0..ONE_BYTE_READS {
+            stream.push(&chunk(offset, b"a"));
+        }
+
+        assert_eq!(stream.segments.len(), 1);
+        assert_eq!(stream.queued_len(), ONE_BYTE_READS);
+    }
+
+    #[test]
+    fn consecutive_holes_are_merged() {
+        let mut stream = BpfTcpStream::default();
+        // uncaptured tail, then a hole, then a chunk with nothing captured
+        stream.push(&partial_chunk(0, b"ab", 4));
+        stream.push(&partial_chunk(6, b"", 2));
+
+        assert_eq!(stream.segments.len(), 2);
+        assert_eq!(stream.queued_len(), 8);
+        assert_eq!(stream.peek_exact(2), bytes(b"ab"));
+        assert_eq!(stream.peek_exact(8), Some(Received::Missing));
+    }
+
+    #[test]
+    fn stream_with_too_many_holes_is_given_up() {
+        // far above any segment cap a real DNS answer needs
+        const ALTERNATIONS: u64 = 1000;
+        let mut stream = BpfTcpStream::default();
+        // one byte read, one byte skipped with MSG_TRUNC, over and over
+        for i in 0..ALTERNATIONS {
+            stream.push(&chunk(i * 2, b"a"));
+        }
+
+        assert!(stream.is_broken());
     }
 }
