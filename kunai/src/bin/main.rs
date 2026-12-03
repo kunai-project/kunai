@@ -1781,10 +1781,15 @@ impl EventConsumer<'_> {
             return;
         }
 
+        let messages = self.tcp_dns_streams.push(&e.data);
+        if messages.is_empty() {
+            return;
+        }
+
         let mut std_info = self.build_std_event_info(e.info);
         std_info.override_type(Type::DnsQuery);
 
-        for message in self.tcp_dns_streams.push(&e.data) {
+        for message in messages {
             let DnsMessage::Complete(message) = message else {
                 debug!("truncated DNS answer over TCP from {:?}", e.data.dst);
                 continue;
