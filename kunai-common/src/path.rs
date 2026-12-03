@@ -325,7 +325,7 @@ impl Path {
                 &self.buffer[..len]
             }
             Mode::Prepend => {
-                let len = self.len().clamp(0, MAX_PATH_LEN - 255);
+                let len = self.len().clamp(0, self.buffer.len());
                 &self.buffer[(self.buffer.len() - len)..]
             }
         }
