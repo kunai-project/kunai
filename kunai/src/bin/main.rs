@@ -1781,7 +1781,8 @@ impl EventConsumer<'_> {
             return;
         }
 
-        let messages = self.tcp_dns_streams.push(&e.data);
+        let chunk = &e.data;
+        let messages = self.tcp_dns_streams.push(chunk);
         if messages.is_empty() {
             return;
         }
@@ -1791,7 +1792,7 @@ impl EventConsumer<'_> {
 
         for message in messages {
             let DnsMessage::Complete(message) = message else {
-                debug!("truncated DNS answer over TCP from {:?}", e.data.dst);
+                debug!("truncated DNS answer over TCP from {:?}", chunk.dst);
                 continue;
             };
             let responses = match domain_responses(&message) {
@@ -1799,12 +1800,11 @@ impl EventConsumer<'_> {
                 Err(err) => {
                     debug!(
                         "failed to parse DNS answer over TCP from {:?}: {err}",
-                        e.data.dst
+                        chunk.dst
                     );
                     continue;
                 }
             };
-            let chunk = &e.data;
             self.handle_dns_responses(&std_info, chunk.socket, chunk.src, chunk.dst, responses);
         }
     }
