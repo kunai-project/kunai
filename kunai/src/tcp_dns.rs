@@ -11,7 +11,7 @@
 use kunai_common::bpf_events::TcpChunk;
 use lru_st::collections::LruHashMap;
 
-use crate::tcp_stream::{Received, TcpStream};
+use crate::tcp_stream::{BpfTcpStream, Received};
 
 const MAX_STREAMS: usize = 1024;
 const MAX_MESSAGE_SIZE: u64 = 4096;
@@ -25,7 +25,7 @@ pub enum DnsMessage {
 
 /// Removes the next DNS message from the front of `stream`, `None` until one
 /// is fully received.
-fn pop_dns_message(stream: &mut TcpStream) -> Option<DnsMessage> {
+fn pop_dns_message(stream: &mut BpfTcpStream) -> Option<DnsMessage> {
     let prefix = match stream.peek_exact(LENGTH_PREFIX_SIZE)? {
         Received::Bytes(prefix) => prefix,
         Received::Missing => {
@@ -51,7 +51,7 @@ fn pop_dns_message(stream: &mut TcpStream) -> Option<DnsMessage> {
 }
 
 /// Pushes `chunk` to `stream` and returns the DNS messages it completes.
-fn read_messages(stream: &mut TcpStream, chunk: &TcpChunk) -> Vec<DnsMessage> {
+fn read_messages(stream: &mut BpfTcpStream, chunk: &TcpChunk) -> Vec<DnsMessage> {
     stream.push(chunk);
     let mut messages = vec![];
     while let Some(message) = pop_dns_message(stream) {
@@ -64,7 +64,7 @@ fn read_messages(stream: &mut TcpStream, chunk: &TcpChunk) -> Vec<DnsMessage> {
 type StreamKey = (u64, u32, u128, u16);
 
 pub struct TcpDnsStreams {
-    streams: LruHashMap<StreamKey, TcpStream>,
+    streams: LruHashMap<StreamKey, BpfTcpStream>,
 }
 
 impl Default for TcpDnsStreams {
@@ -93,7 +93,7 @@ impl TcpDnsStreams {
             return vec![];
         }
 
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         let messages = read_messages(&mut stream, chunk);
         self.streams.insert(key, stream);
         messages
@@ -268,7 +268,7 @@ mod tests {
     fn pop_waits_for_whole_message() {
         let answer = message(1, 40);
         let bytes = framed(&[&answer]);
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
 
         stream.push(&chunk(0, &bytes[..1]));
         assert_eq!(pop_dns_message(&mut stream), None);
@@ -286,7 +286,7 @@ mod tests {
     fn pop_truncates_message_with_missing_bytes_then_frames_next() {
         let next = message(2, 20);
         let bytes = framed(&[&message(1, 100), &next]);
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
 
         stream.push(&partial_chunk(0, &bytes[..50], 102));
         stream.push(&chunk(102, &bytes[102..]));
@@ -302,7 +302,7 @@ mod tests {
     fn pop_gives_up_when_prefix_is_missing() {
         let first = message(1, 10);
         let bytes = framed(&[&first, &message(2, 10)]);
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
 
         stream.push(&chunk(0, &bytes[..12]));
         stream.push(&chunk(13, &bytes[13..]));
@@ -318,7 +318,7 @@ mod tests {
     fn pop_discards_oversized_message_then_frames_next() {
         let next = message(2, 20);
         let bytes = framed(&[&message(1, MAX_MESSAGE_SIZE + 1), &next]);
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
 
         stream.push(&chunk(0, &bytes[..TCP_CHUNK_MAX_DATA]));
         assert_eq!(pop_dns_message(&mut stream), Some(DnsMessage::Truncated));

@@ -42,14 +42,14 @@ impl Segment {
 }
 
 #[derive(Default)]
-pub struct TcpStream {
+pub struct BpfTcpStream {
     next_offset: u64,
     segments: VecDeque<Segment>,
     to_discard: u64,
     is_broken: bool,
 }
 
-impl TcpStream {
+impl BpfTcpStream {
     /// Queues the bytes of `chunk` not queued yet.
     pub fn push(&mut self, chunk: &TcpChunk) {
         if self.is_broken {
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn chunks_are_queued_in_order() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abc"));
         stream.push(&chunk(3, b"de"));
 
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn peek_exact_does_not_consume() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abc"));
 
         assert_eq!(stream.peek_exact(2), bytes(b"ab"));
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn overlapping_chunk_queues_only_new_bytes() {
         // a read after a peek copies again bytes already seen
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abc"));
         stream.push(&chunk(0, b"abcdef"));
 
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn chunk_already_seen_is_ignored() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abc"));
         stream.push(&chunk(1, b"b"));
 
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn uncaptured_tail_is_missing() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&partial_chunk(0, b"abc", 5));
 
         assert_eq!(stream.peek_exact(3), bytes(b"abc"));
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn captured_bytes_beyond_copied_ones_are_ignored() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&partial_chunk(0, b"abcd", 2));
 
         assert_eq!(stream.peek_exact(2), bytes(b"ab"));
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn hole_between_chunks_is_missing() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"ab"));
         stream.push(&chunk(4, b"ef"));
 
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn discard_drops_queued_bytes() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abcdef"));
         stream.discard(2);
 
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn discard_drops_bytes_not_pushed_yet() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"ab"));
         stream.discard(5);
 
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn discard_across_missing_bytes() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&partial_chunk(0, b"ab", 6));
         stream.push(&chunk(6, b"gh"));
 
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn take_exact_whole_segments() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"ab"));
         stream.push(&chunk(2, b"cdef"));
 
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn take_exact_part_of_segment() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abcdef"));
 
         assert_eq!(stream.take_exact(2), bytes(b"ab"));
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn take_exact_across_segments() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"ab"));
         stream.push(&chunk(2, b"cd"));
 
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn take_exact_removes_missing_bytes() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&partial_chunk(0, b"ab", 4));
         stream.push(&chunk(4, b"ef"));
 
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn take_exact_more_than_queued_removes_nothing() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"abc"));
 
         assert_eq!(stream.take_exact(4), None);
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn queued_len_counts_missing_bytes() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&partial_chunk(0, b"ab", 5));
         assert_eq!(stream.queued_len(), 5);
 
@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn overflowing_offset_breaks_stream() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"ab"));
         stream.push(&chunk(u64::MAX - 1, b"cd"));
 
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn given_up_stream_drops_queue_and_next_chunks() {
-        let mut stream = TcpStream::default();
+        let mut stream = BpfTcpStream::default();
         stream.push(&chunk(0, b"ab"));
         stream.give_up();
 
