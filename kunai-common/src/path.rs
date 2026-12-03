@@ -325,7 +325,7 @@ impl Path {
                 &self.buffer[..len]
             }
             Mode::Prepend => {
-                let len = self.len().clamp(0, MAX_PATH_LEN - 255);
+                let len = self.len().clamp(0, self.buffer.len());
                 &self.buffer[(self.buffer.len() - len)..]
             }
         }
@@ -391,5 +391,56 @@ mod test {
         let pb = std::path::PathBuf::from("/bin/true");
         let p = Path::try_from(&pb).unwrap();
         assert_eq!(p.to_path_buf(), pb);
+    }
+
+    /// Builds an absolute path of `len` bytes made of 255-byte components,
+    /// the longest name eBPF accepts.
+    fn path_of_len(len: usize) -> String {
+        let component = "a".repeat(MAX_NAME);
+        let mut path = String::new();
+        while path.len() < len {
+            path.push('/');
+            path.push_str(&component);
+        }
+        path.truncate(len);
+        path
+    }
+
+    /// Stores `s` the way eBPF does (at the end of the buffer) and checks
+    /// that userland reads the whole path back.
+    fn assert_prepend_round_trip(s: &str) {
+        let mut p = Path::default();
+        assert_eq!(p.copy_from_str(s, Mode::Prepend), Ok(s.len()));
+        assert_eq!(p.as_slice(), s.as_bytes());
+        assert!(p.is_absolute());
+        assert_eq!(p.to_path_buf(), path::PathBuf::from(s));
+    }
+
+    #[test]
+    fn prepend_path_of_769_bytes_is_read_back_whole() {
+        assert_prepend_round_trip(&path_of_len(769));
+    }
+
+    #[test]
+    fn prepend_path_of_770_bytes_is_read_back_whole() {
+        assert_prepend_round_trip(&path_of_len(770));
+    }
+
+    #[test]
+    fn prepend_path_of_1023_bytes_is_read_back_whole() {
+        assert_prepend_round_trip(&path_of_len(1023));
+    }
+
+    #[test]
+    fn prepend_path_of_max_len_is_read_back_whole() {
+        assert_prepend_round_trip(&path_of_len(MAX_PATH_LEN));
+    }
+
+    #[test]
+    fn prepend_multibyte_path_is_read_back_whole() {
+        // 901 bytes: keeping only the last 769 would start inside an 'é'.
+        let s = format!("/{}", "é".repeat(450));
+        assert_eq!(s.len(), 901);
+        assert_prepend_round_trip(&s);
     }
 }
