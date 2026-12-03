@@ -14,8 +14,8 @@ use lru_st::collections::LruHashMap;
 use crate::tcp_stream::{Received, TcpStream};
 
 const MAX_STREAMS: usize = 1024;
-const MAX_MESSAGE_SIZE: usize = 4096;
-const LENGTH_PREFIX_SIZE: usize = 2;
+const MAX_MESSAGE_SIZE: u64 = 4096;
+const LENGTH_PREFIX_SIZE: u64 = 2;
 
 #[derive(Debug, PartialEq)]
 pub enum DnsMessage {
@@ -33,8 +33,8 @@ fn pop_dns_message(stream: &mut TcpStream) -> Option<DnsMessage> {
             return None;
         }
     };
-    let message_len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
-    let framed_len = (LENGTH_PREFIX_SIZE + message_len) as u64;
+    let message_len = u64::from(u16::from_be_bytes([prefix[0], prefix[1]]));
+    let framed_len = LENGTH_PREFIX_SIZE + message_len;
     if message_len > MAX_MESSAGE_SIZE {
         stream.discard(framed_len);
         return Some(DnsMessage::Truncated);
@@ -43,7 +43,7 @@ fn pop_dns_message(stream: &mut TcpStream) -> Option<DnsMessage> {
         return None;
     }
 
-    stream.discard(LENGTH_PREFIX_SIZE as u64);
+    stream.discard(LENGTH_PREFIX_SIZE);
     match stream.take_exact(message_len)? {
         Received::Bytes(message) => Some(DnsMessage::Complete(message)),
         Received::Missing => Some(DnsMessage::Truncated),
@@ -108,7 +108,7 @@ mod tests {
     const SOCK_ID: u64 = 0xffff_8880_0000_1000;
     const STREAM_START: u32 = 1000;
 
-    fn message(id: u8, size: usize) -> Vec<u8> {
+    fn message(id: u8, size: u64) -> Vec<u8> {
         (0..size).map(|i| id.wrapping_add(i as u8)).collect()
     }
 

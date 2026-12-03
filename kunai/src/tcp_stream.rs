@@ -91,10 +91,10 @@ impl TcpStream {
     }
 
     /// First `count` queued bytes, `None` until `count` bytes are queued.
-    pub fn peek_exact(&self, count: usize) -> Option<Received> {
-        let mut bytes = Vec::with_capacity(count);
+    pub fn peek_exact(&self, count: u64) -> Option<Received> {
+        let mut bytes = Vec::new();
         let mut has_missing = false;
-        let mut left = count as u64;
+        let mut left = count;
         for segment in &self.segments {
             if left == 0 {
                 break;
@@ -123,16 +123,16 @@ impl TcpStream {
 
     /// Removes the first `count` queued bytes, `None` and nothing removed
     /// until `count` bytes are queued.
-    pub fn take_exact(&mut self, count: usize) -> Option<Received> {
+    pub fn take_exact(&mut self, count: u64) -> Option<Received> {
         // usual case, the bytes asked for are exactly one read: no copy
-        if matches!(self.segments.front(), Some(Segment::Bytes(front)) if front.len() == count)
+        if matches!(self.segments.front(), Some(front @ Segment::Bytes(_)) if front.len() == count)
             && let Some(Segment::Bytes(bytes)) = self.segments.pop_front()
         {
             return Some(Received::Bytes(bytes));
         }
 
         let taken = self.peek_exact(count)?;
-        self.discard(count as u64);
+        self.discard(count);
         Some(taken)
     }
 
