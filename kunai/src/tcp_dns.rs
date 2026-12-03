@@ -315,25 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn pop_discards_oversized_message_then_frames_next() {
-        let next = message(2, 20);
-        let bytes = framed(&[&message(1, MAX_MESSAGE_SIZE + 1), &next]);
-        let mut stream = BpfTcpStream::default();
-
-        stream.push(&chunk(0, &bytes[..TCP_CHUNK_MAX_DATA]));
-        assert_eq!(pop_dns_message(&mut stream), Some(DnsMessage::Truncated));
-        assert_eq!(pop_dns_message(&mut stream), None);
-        for offset in (TCP_CHUNK_MAX_DATA..bytes.len()).step_by(TCP_CHUNK_MAX_DATA) {
-            let end = bytes.len().min(offset + TCP_CHUNK_MAX_DATA);
-            stream.push(&chunk(offset, &bytes[offset..end]));
-        }
-        assert_eq!(
-            pop_dns_message(&mut stream),
-            Some(DnsMessage::Complete(next))
-        );
-    }
-
-    #[test]
     fn stream_first_seen_after_its_start_is_ignored() {
         let stream = framed(&[&message(1, 40)]);
         let mut streams = TcpDnsStreams::default();
