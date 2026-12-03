@@ -26,9 +26,11 @@ impl<const N: usize> Buffer<N> {
     }
 }
 
-#[cfg(test)]
 impl<const N: usize> Buffer<N> {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+    /// # Panics
+    ///
+    /// If `bytes` is longer than `N`.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
         let mut b = Self::new();
         b.buf[..bytes.len()].copy_from_slice(bytes);
         b.len = bytes.len();
@@ -41,10 +43,7 @@ mod tests {
     use super::Buffer;
 
     fn buffer(bytes: &[u8]) -> Buffer<64> {
-        let mut b = Buffer::<64>::new();
-        b.buf[..bytes.len()].copy_from_slice(bytes);
-        b.len = bytes.len();
-        b
+        Buffer::<64>::from_bytes(bytes)
     }
 
     #[test]

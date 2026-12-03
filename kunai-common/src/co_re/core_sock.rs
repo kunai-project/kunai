@@ -1,5 +1,6 @@
 use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{bpf_probe_read_kernel_buf, bpf_probe_read_user_buf};
+use core::ffi::c_char;
 
 use super::bindings::{self, *};
 use super::{CoRe, bio_vec, iov_iter, iovec, page, rust_shim_kernel_impl, rust_shim_user_impl};
@@ -99,6 +100,29 @@ impl sock {
     }
 
     rust_shim_kernel_impl!(pub, sock, sk_receive_queue, sk_buff_head);
+
+    /// Equivalent of the kernel's `tcp_sk()`, only valid on a TCP socket.
+    #[inline(always)]
+    pub fn as_tcp_sock(&self) -> tcp_sock {
+        tcp_sock::from_ptr(self.as_ptr() as *const _)
+    }
+}
+
+#[allow(non_camel_case_types)]
+pub type tcp_sock = CoRe<bindings::tcp_sock>;
+
+impl tcp_sock {
+    rust_shim_kernel_impl!(pub, tcp_sock, copied_seq, u32);
+    rust_shim_kernel_impl!(pub, tcp_sock, rcv_nxt, u32);
+    rust_shim_kernel_impl!(pub, tcp_sock, bytes_received, u64);
+}
+
+#[allow(non_camel_case_types)]
+pub type tcp_skb_cb = CoRe<bindings::tcp_skb_cb>;
+
+impl tcp_skb_cb {
+    rust_shim_kernel_impl!(pub, tcp_skb_cb, seq, u32);
+    rust_shim_kernel_impl!(pub, tcp_skb_cb, tcp_flags, u16);
 }
 
 #[allow(non_camel_case_types)]
@@ -187,6 +211,8 @@ impl msghdr {
 pub type sk_buff = CoRe<bindings::sk_buff>;
 
 impl sk_buff {
+    rust_shim_kernel_impl!(pub, sk_buff, sk, sock);
+    rust_shim_kernel_impl!(pub(self), _cb, sk_buff, cb, *mut c_char);
     rust_shim_kernel_impl!(pub, sk_buff, len, u32);
     rust_shim_kernel_impl!(pub, sk_buff, data_len, u32);
     rust_shim_kernel_impl!(pub, sk_buff, transport_header, u16);
@@ -195,6 +221,12 @@ impl sk_buff {
     rust_shim_kernel_impl!(pub, sk_buff, end, u32);
     rust_shim_kernel_impl!(pub, sk_buff, head, *mut u8);
     rust_shim_kernel_impl!(pub, sk_buff, data, *mut u8);
+
+    /// Equivalent of the kernel's `TCP_SKB_CB()`, only valid on a TCP skb.
+    #[inline(always)]
+    pub unsafe fn tcp_cb(&self) -> Option<tcp_skb_cb> {
+        unsafe { Some(tcp_skb_cb::from_ptr(self._cb()? as *const _)) }
+    }
 
     /// Size of the data stored in the skb head, the rest is in fragments.
     #[inline(always)]

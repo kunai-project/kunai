@@ -1,5 +1,5 @@
 use crate::bpf_events::Event;
-use crate::net::{IpProto, SocketInfo};
+use crate::net::SocketInfo;
 use crate::{buffer::Buffer, net::SockAddr};
 
 pub const DNS_MAX_PACKET_SIZE: usize = 2048;
@@ -19,27 +19,10 @@ pub struct DnsQueryData {
     pub src: SockAddr,
     pub dst: SockAddr,
     pub data: Buffer<DNS_MAX_PACKET_SIZE>,
-    pub tcp_header: bool,
     pub error: DnsError,
 }
 
 pub type DnsQueryEvent = Event<DnsQueryData>;
-
-impl DnsQueryData {
-    pub fn header_is_null(&self) -> bool {
-        let h = &self.packet_data()[..12];
-        h.iter().filter(|&&b| b == 0).count() == 12
-    }
-
-    pub fn packet_data(&self) -> &[u8] {
-        // this is a TCP connection
-        if self.socket.proto == IpProto::TCP as u16 && self.tcp_header && self.data.len() >= 14 {
-            // there are two bytes at front encoding the size of the packet
-            return &self.data.as_slice()[2..];
-        }
-        self.data.as_slice()
-    }
-}
 
 #[cfg(feature = "user")]
 pub use user::*;
@@ -379,79 +362,84 @@ mod user {
     }
 
     impl DnsQueryData {
-        /// Parses DNS packet data and returns responses grouped by domain name.
-        ///
-        /// This function extracts DNS query responses from the packet data and organizes them
-        /// by domain name. For each domain query, it collects all associated resource records
-        /// and handles CNAME records by including both the CNAME and its target resolution.
-        ///
-        /// # Returns
-        ///
-        /// A vector of `DomainResponse` structs, each containing:
-        /// - `qname`: The queried domain name
-        /// - `qtype`: The query type (e.g., "A", "AAAA", "CNAME")
-        /// - `answers`: A list of string representations of the resource records
-        ///
-        /// # Errors
-        ///
-        /// Returns `dns_parser::Error` if the DNS packet cannot be parsed or is malformed.
+        /// Parses the UDP datagram with [`domain_responses`].
         pub fn domain_responses(&self) -> Result<Vec<DomainResponse>, SimpleDnsError> {
-            let packet = Packet::parse(self.packet_data())?;
-            let mut out: Vec<DomainResponse> = vec![];
+            domain_responses(self.data.as_slice())
+        }
+    }
 
-            let mut domain_records: HashMap<String, Vec<ResourceRecord<'_>>> = HashMap::new();
-            packet.answers.into_iter().for_each(|r| {
-                match domain_records.entry(name_to_string(&r.name)) {
-                    Entry::Occupied(mut occupied_entry) => occupied_entry.get_mut().push(r),
-                    Entry::Vacant(vacant_entry) => {
-                        vacant_entry.insert(vec![r]);
-                    }
-                };
-            });
+    /// Parses a DNS message and returns responses grouped by domain name.
+    ///
+    /// This function extracts DNS query responses from the message and organizes them
+    /// by domain name. For each domain query, it collects all associated resource records
+    /// and handles CNAME records by including both the CNAME and its target resolution.
+    ///
+    /// # Returns
+    ///
+    /// A vector of `DomainResponse` structs, each containing:
+    /// - `qname`: The queried domain name
+    /// - `qtype`: The query type (e.g., "A", "AAAA", "CNAME")
+    /// - `answers`: A list of string representations of the resource records
+    ///
+    /// # Errors
+    ///
+    /// Returns `dns_parser::Error` if the DNS message cannot be parsed or is malformed.
+    pub fn domain_responses(message: &[u8]) -> Result<Vec<DomainResponse>, SimpleDnsError> {
+        let packet = Packet::parse(message)?;
+        let mut out: Vec<DomainResponse> = vec![];
 
-            for q in packet.questions.iter() {
-                let mut cname_resp = None;
+        let mut domain_records: HashMap<String, Vec<ResourceRecord<'_>>> = HashMap::new();
+        packet.answers.into_iter().for_each(|r| {
+            match domain_records.entry(name_to_string(&r.name)) {
+                Entry::Occupied(mut occupied_entry) => occupied_entry.get_mut().push(r),
+                Entry::Vacant(vacant_entry) => {
+                    vacant_entry.insert(vec![r]);
+                }
+            };
+        });
 
-                let qname = name_to_string(&q.qname);
+        for q in packet.questions.iter() {
+            let mut cname_resp = None;
 
-                if let Some(records) = domain_records.remove(&qname) {
-                    for r in records.iter() {
-                        // we have a CNAME in response so we must also
-                        // have the matching record for that one
-                        if let RData::CNAME(cname) = &r.rdata {
-                            let cname_str = name_to_string(&cname.0);
-                            // check if we have response for the CNAME record
-                            if let Some(records) = domain_records.remove(&cname_str) {
-                                cname_resp = Some(DomainResponse {
-                                    qname: cname_str,
-                                    qtype: Cow::Borrowed(qtype_as_str(&q.qtype)),
-                                    records: records
-                                        .into_iter()
-                                        .map(|r| rdata_to_string(&r.rdata))
-                                        .collect(),
-                                });
-                            }
+            let qname = name_to_string(&q.qname);
+
+            if let Some(records) = domain_records.remove(&qname) {
+                for r in records.iter() {
+                    // we have a CNAME in response so we must also
+                    // have the matching record for that one
+                    if let RData::CNAME(cname) = &r.rdata {
+                        let cname_str = name_to_string(&cname.0);
+                        // check if we have response for the CNAME record
+                        if let Some(records) = domain_records.remove(&cname_str) {
+                            cname_resp = Some(DomainResponse {
+                                qname: cname_str,
+                                qtype: Cow::Borrowed(qtype_as_str(&q.qtype)),
+                                records: records
+                                    .into_iter()
+                                    .map(|r| rdata_to_string(&r.rdata))
+                                    .collect(),
+                            });
                         }
                     }
+                }
 
-                    out.push(DomainResponse {
-                        qname,
-                        qtype: Cow::Borrowed(qtype_as_str(&q.qtype)),
-                        records: records
-                            .into_iter()
-                            .map(|r| rdata_to_string(&r.rdata))
-                            .collect(),
-                    });
+                out.push(DomainResponse {
+                    qname,
+                    qtype: Cow::Borrowed(qtype_as_str(&q.qtype)),
+                    records: records
+                        .into_iter()
+                        .map(|r| rdata_to_string(&r.rdata))
+                        .collect(),
+                });
 
-                    // we push cname_resp at the end so that we first see
-                    // the CNAME record in the logs
-                    if let Some(r) = cname_resp {
-                        out.push(r)
-                    }
+                // we push cname_resp at the end so that we first see
+                // the CNAME record in the logs
+                if let Some(r) = cname_resp {
+                    out.push(r)
                 }
             }
-            Ok(out)
         }
+        Ok(out)
     }
 }
 
@@ -494,7 +482,6 @@ mod tests {
             src: SockAddr::default(),
             dst: SockAddr::default(),
             data: Buffer::from_bytes(&packet.build_bytes_vec().unwrap()),
-            tcp_header: false,
             error: DnsError::None,
         }
     }

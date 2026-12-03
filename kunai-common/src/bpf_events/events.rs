@@ -15,6 +15,8 @@ mod dns_query;
 pub use dns_query::*;
 mod send_entropy;
 pub use send_entropy::*;
+mod tcp_chunk;
+pub use tcp_chunk::*;
 mod init_module;
 pub use init_module::*;
 mod exit;
@@ -101,6 +103,7 @@ const fn max_bpf_event_size() -> usize {
             Type::Error => ErrorEvent::size_of(),
             Type::SyscoreResume => SysCoreResumeEvent::size_of(),
             Type::UserNsMap => UserNsMapEvent::size_of(),
+            Type::TcpChunk => TcpChunkEvent::size_of(),
             // these are event types only used in user land
             Type::Unknown
             | Type::EndConfigurable

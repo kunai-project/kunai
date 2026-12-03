@@ -172,6 +172,8 @@ pub enum Type {
     SyscoreResume,
     #[str("user_ns_map")]
     UserNsMap,
+    #[str("tcp_chunk")]
+    TcpChunk,
 
     // !!! all new event types must be put before max
     #[str("max")]
