@@ -1,7 +1,7 @@
 use super::*;
 use aya_ebpf::{cty::c_int, programs::ProbeContext};
 
-use kunai_common::net::{IpProto, SaFamily, SockAddr, SocketInfo};
+use kunai_common::net::{IpProto, SaFamily, SockAddr, SockType, SocketInfo};
 
 const DNS_HEADER_SIZE: usize = 12;
 const DNS_PORT: u16 = 53;
@@ -94,7 +94,8 @@ unsafe fn is_tcp_dns_sock(sock: co_re::sock) -> ProbeResult<bool> {
     unsafe {
         let si = SocketInfo::try_from(sock)?;
         let is_inet = si.is_family(SaFamily::AF_INET) || si.is_family(SaFamily::AF_INET6);
-        if !is_inet || si.proto != IpProto::TCP as u16 {
+        // a raw socket can have the TCP protocol and a peer port too
+        if !is_inet || !si.is_type(SockType::SOCK_STREAM) || si.proto != IpProto::TCP as u16 {
             return Ok(false);
         }
 
