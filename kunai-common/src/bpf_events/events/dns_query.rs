@@ -24,13 +24,6 @@ pub struct DnsQueryData {
 
 pub type DnsQueryEvent = Event<DnsQueryData>;
 
-impl DnsQueryData {
-    pub fn header_is_null(&self) -> bool {
-        let h = &self.data.as_slice()[..12];
-        h.iter().filter(|&&b| b == 0).count() == 12
-    }
-}
-
 #[cfg(feature = "user")]
 pub use user::*;
 

@@ -40,9 +40,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `to_string_lossy` is renamed `escaped` and `to_argv` returns
   `Vec<String>`. `get_clk_tck` returns `u64` and fails on a `CLK_TCK`
   outside `1..=NS_PER_SEC`; `KeyError::InvalidClkTck` is removed, such a
-  value is reported as `KeyError::Io`. `DnsQueryData::packet_data` and
-  `DnsQueryData::tcp_header` are removed; parse a DNS message with
-  `domain_responses(&[u8])`.
+  value is reported as `KeyError::Io`. `DnsQueryData::packet_data`,
+  `DnsQueryData::tcp_header` and `DnsQueryData::header_is_null` are
+  removed; parse a DNS message with `domain_responses(&[u8])`.
 - Building from source: `xtask` and its aliases (`xrun`, `xbuild`,
   `xrelease`) are removed in favour of standard `cargo` commands.
 
