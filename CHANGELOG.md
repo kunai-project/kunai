@@ -105,6 +105,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   opened length and publish no digest when a read fails.
 - eBPF probes reject a file descriptor equal to the size of the task's fd
   table. One slot past the end of the table was read.
+- File paths of 770 to 1024 bytes are reported whole. Their first bytes
+  were dropped, so a truncated path could be hashed, scanned and reported
+  in place of the real one.
 
 ### Fixed
 
