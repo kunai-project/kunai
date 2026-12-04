@@ -5,7 +5,13 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::Mutex,
+    time::Duration,
 };
+
+/// Scans run on the event processing path, so a slow rule or a hostile
+/// file must not stall it. yara-x rounds this up to whole seconds and
+/// checks it once per second, so 3s means aborting after 2s to 3s.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// yara-x uses a lot of lifetimes, which makes it hard to integrate
 /// in existing code. So this module mainly redefines easier types
@@ -53,7 +59,8 @@ impl Scanner<'_> {
         });
         let rules_ptr = std::ptr::from_ref(&pinned_rules.rules);
         let rules_ref = unsafe { rules_ptr.as_ref().unwrap() };
-        let scanner = yara_x::Scanner::new(rules_ref);
+        let mut scanner = yara_x::Scanner::new(rules_ref);
+        scanner.set_timeout(SCAN_TIMEOUT);
 
         Self {
             scanner: scanner.into(),

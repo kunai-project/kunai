@@ -587,8 +587,8 @@ pub struct Caches {
     // since hashes and signatures are not computed
     // at the same time. It seems a better option
     // to separate into two HashMaps to prevent
-    // any race
-    signatures: LruHashMap<Key, Arc<[String]>>,
+    // any race. Errors are cached only when a rescan would fail the same way.
+    signatures: LruHashMap<Key, Result<Arc<[String]>, String>>,
 }
 
 const NS_CACHE_SIZE: usize = 256;
@@ -707,8 +707,11 @@ impl Caches {
             if size > FILE_SIZE_SCAN_LIMIT {
                 scan_error = Some(String::from("partial scan, file size exceeds scan limit"));
             }
-            if let Some(sigs) = self.signatures.get(&key) {
-                signatures = Some(Arc::clone(sigs));
+            if let Some(cached) = self.signatures.get(&key) {
+                match cached {
+                    Ok(sigs) => signatures = Some(Arc::clone(sigs)),
+                    Err(e) => scan_error = Some(e.clone()),
+                }
                 // we clear scanner, we don't need it
                 scanner = None;
             }
@@ -722,15 +725,22 @@ impl Caches {
 
                 if let Some(scanner) = scanner {
                     let res = match reader.as_mut() {
-                        Ok(r) => scan_signatures(r, size, scanner).map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
+                        Ok(r) => scan_signatures(r, size, scanner),
+                        // copied, the reader error is still needed for hashes below
+                        Err(e) => Err(io::Error::new(e.kind(), e.to_string()).into()),
                     };
                     match res {
                         Ok(sigs) => {
-                            self.signatures.insert(key.clone(), Arc::clone(&sigs));
+                            self.signatures.insert(key.clone(), Ok(Arc::clone(&sigs)));
                             signatures = Some(sigs);
                         }
-                        Err(e) => scan_error = Some(e),
+                        // a rescan of the same file would time out again
+                        Err(e @ Error::ScanError(yara_x::ScanError::Timeout)) => {
+                            let e = e.to_string();
+                            self.signatures.insert(key.clone(), Err(e.clone()));
+                            scan_error = Some(e);
+                        }
+                        Err(e) => scan_error = Some(e.to_string()),
                     }
                 }
 
