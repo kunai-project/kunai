@@ -108,6 +108,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - File paths of 770 to 1024 bytes are reported whole. Their first bytes
   were dropped, so a truncated path could be hashed, scanned and reported
   in place of the real one.
+- YARA scans time out after 3 seconds and report a `yara scan error:
+  timeout` scan error. A slow rule or crafted file could stall event
+  processing. A file that timed out is not scanned again until it changes.
 
 ### Fixed
 
