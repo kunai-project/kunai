@@ -2557,6 +2557,7 @@ struct EventProducer {
     agent_evt_info: AgentEventInfo,
     // flag to be set when the producer needs to reload
     reload: bool,
+    mnt_namespaces: cache::SharedMntNsCache,
 }
 
 const fn optimal_page_count(page_size: usize, max_event_size: usize, n_events: usize) -> usize {
@@ -2570,6 +2571,7 @@ impl EventProducer {
         bpf: &mut Ebpf,
         config: Config,
         sender: mpsc::Sender<EbpfEvent>,
+        mnt_namespaces: cache::SharedMntNsCache,
     ) -> anyhow::Result<Self> {
         let filter = (&config).try_into()?;
         let stats_map: AyaHashMap<_, Type, u64> = AyaHashMap::try_from(
@@ -2597,6 +2599,7 @@ impl EventProducer {
             tasks: vec![],
             stop: false,
             reload: false,
+            mnt_namespaces,
         })
     }
 
@@ -2638,6 +2641,30 @@ impl EventProducer {
 
     async fn send_event(&self, event: EbpfEvent) -> Result<(), SendError<EbpfEvent>> {
         self.sender.send(event).await
+    }
+
+    /// Opens the mount namespace of an event as soon as it is read: a busy
+    /// consumer may handle it after the namespace's last process exited.
+    fn cache_namespace(&self, i: &bpf_events::EventInfo) {
+        // the consumer doesn't track exiting processes either
+        if matches!(i.etype, Type::Exit | Type::ExitGroup) {
+            return;
+        }
+        let Some(ns) = EventConsumer::mnt_ns_from_task(&i.process) else {
+            return;
+        };
+        // tracking holds the namespace, and so its inode number, until the
+        // consumer handles the process exit, which comes after this event
+        let pid = i.process.pid;
+        let track = Some(ProcKey::from(&i.process));
+        let res = self
+            .mnt_namespaces
+            .lock()
+            .expect(cache::MNT_NS_LOCK_POISONED)
+            .cache(pid, ns, track);
+        if let Err(e) = res {
+            debug!("failed to cache namespace pid={pid} ns={ns}: {e}");
+        }
     }
 
     /// Set event batch number then pipe event
@@ -2915,6 +2942,9 @@ impl EventProducer {
                         if ep.process_time_critical(&mut evt) {
                             continue;
                         }
+
+                        // before anything waiting on the consumer
+                        ep.cache_namespace(evt.info());
 
                         // passing through some events directly to the consumer
                         // this is mostly usefull for correlation purposes
@@ -3835,6 +3865,7 @@ impl Command {
 
         // we start consumer
         let mut cons = EventConsumer::with_config(conf.clone())?;
+        let mnt_namespaces = cons.sink.caches.mnt_namespaces();
         let mut cons_task = runtime.spawn(async move {
             #[cfg(debug_assertions)]
             let mut last_ts = 0;
@@ -3883,8 +3914,12 @@ impl Command {
                     info!("Starting event producer");
                     // we start producer
                     let mut bpf = kunai::prepare_bpf(current_kernel, &kernel_syms, &conf, vll)?;
-                    let mut prod =
-                        EventProducer::with_params(&mut bpf, conf.clone(), sender.clone())?;
+                    let mut prod = EventProducer::with_params(
+                        &mut bpf,
+                        conf.clone(),
+                        sender.clone(),
+                        Arc::clone(&mnt_namespaces),
+                    )?;
 
                     // we create and pipe a start event
                     if let Ok(start) = prod
