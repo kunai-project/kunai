@@ -587,8 +587,8 @@ pub struct Caches {
     // since hashes and signatures are not computed
     // at the same time. It seems a better option
     // to separate into two HashMaps to prevent
-    // any race
-    signatures: LruHashMap<Key, Arc<[String]>>,
+    // any race. Errors are cached only when a rescan would fail the same way.
+    signatures: LruHashMap<Key, Result<Arc<[String]>, String>>,
 }
 
 const NS_CACHE_SIZE: usize = 256;
@@ -707,8 +707,11 @@ impl Caches {
             if size > FILE_SIZE_SCAN_LIMIT {
                 scan_error = Some(String::from("partial scan, file size exceeds scan limit"));
             }
-            if let Some(sigs) = self.signatures.get(&key) {
-                signatures = Some(Arc::clone(sigs));
+            if let Some(cached) = self.signatures.get(&key) {
+                match cached {
+                    Ok(sigs) => signatures = Some(Arc::clone(sigs)),
+                    Err(e) => scan_error = Some(e.clone()),
+                }
                 // we clear scanner, we don't need it
                 scanner = None;
             }
@@ -722,15 +725,22 @@ impl Caches {
 
                 if let Some(scanner) = scanner {
                     let res = match reader.as_mut() {
-                        Ok(r) => scan_signatures(r, size, scanner).map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
+                        Ok(r) => scan_signatures(r, size, scanner),
+                        // copied, the reader error is still needed for hashes below
+                        Err(e) => Err(io::Error::new(e.kind(), e.to_string()).into()),
                     };
                     match res {
                         Ok(sigs) => {
-                            self.signatures.insert(key.clone(), Arc::clone(&sigs));
+                            self.signatures.insert(key.clone(), Ok(Arc::clone(&sigs)));
                             signatures = Some(sigs);
                         }
-                        Err(e) => scan_error = Some(e),
+                        // a rescan of the same file would time out again
+                        Err(e @ Error::ScanError(yara_x::ScanError::Timeout)) => {
+                            let e = e.to_string();
+                            self.signatures.insert(key.clone(), Err(e.clone()));
+                            scan_error = Some(e);
+                        }
+                        Err(e) => scan_error = Some(e.to_string()),
                     }
                 }
 
@@ -1413,7 +1423,7 @@ mod file_tests {
         caches.hashes.remove(&key);
         caches
             .signatures
-            .insert(key.clone(), Arc::from(["cached".to_string()]));
+            .insert(key.clone(), Ok(Arc::from(["cached".to_string()])));
         let scan = caches.scan_file(opened(), key, Some(&mut scanner), &db);
         assert_eq!(scan.signatures.unwrap().as_ref(), ["cached"]);
         assert_eq!(scan.scan_error, None);
@@ -1570,6 +1580,47 @@ mod file_tests {
             scan.hashes.error,
             Some(Error::FileSizeScanLimit.to_string())
         );
+    }
+
+    #[test]
+    fn timed_out_scans_are_not_repeated() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![0u8; 100_000]).unwrap();
+        let path = Path::Std(file.path().to_path_buf());
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source(
+                "rule slow { condition: for all i in (0..filesize - 1) : (for all j in \
+                 (0..filesize - 1) : (uint8(i) == uint8(j))) }",
+            )
+            .unwrap();
+        let mut slow_scanner = Scanner::with_rules(compiler.build());
+        // set here so this test does not depend on the scanner's default timeout
+        slow_scanner
+            .lock()
+            .unwrap()
+            .set_timeout(Duration::from_secs(1));
+        let (mut caches, ns) = caches();
+        let db = magic_db::load().unwrap();
+        let timeout = Error::ScanError(yara_x::ScanError::Timeout).to_string();
+
+        let scan = caches
+            .get_scan_in_ns(ns, &path, Some(&mut slow_scanner), &db)
+            .unwrap();
+        assert_eq!(scan.signatures, None);
+        assert_eq!(scan.scan_error, Some(timeout.clone()));
+
+        // a rescan would match this rule, the cached timeout must win
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source("rule always { condition: true }")
+            .unwrap();
+        let mut fast_scanner = Scanner::with_rules(compiler.build());
+        let scan = caches
+            .get_scan_in_ns(ns, &path, Some(&mut fast_scanner), &db)
+            .unwrap();
+        assert_eq!(scan.signatures, None);
+        assert_eq!(scan.scan_error, Some(timeout));
     }
 
     #[test]
