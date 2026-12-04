@@ -979,6 +979,42 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(cache.get(&foreign).unwrap().namespace, foreign);
     }
+
+    #[test]
+    fn mnt_ns_cache_shared_keeps_ns_of_exited_process() {
+        let (mut child, foreign) = foreign_mnt_ns_child();
+        let caches = Caches::with_max_entries(4);
+        let shared = caches.mnt_namespaces();
+
+        // the event reader opens the namespace while its process is alive
+        let res = shared
+            .lock()
+            .unwrap()
+            .cache(child.id() as i32, foreign, None);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        let mut consumer_side = caches.mnt_namespaces.lock().unwrap();
+        assert!(consumer_side.get(&foreign).is_some());
+    }
+
+    #[test]
+    fn ns_lock_released_while_in_mnt_ns() {
+        let mut caches = Caches::with_max_entries(4);
+        let ns = self_mnt_ns();
+        let shared = caches.mnt_namespaces();
+        shared
+            .lock()
+            .unwrap()
+            .cache(std::process::id() as i32, ns, None)
+            .unwrap();
+
+        // the event reader must not wait for scans running in a namespace
+        let is_unlocked = caches.in_mnt_ns(ns, || Ok(shared.try_lock().is_ok()));
+
+        assert!(is_unlocked.unwrap());
+    }
 }
 
 #[cfg(test)]
