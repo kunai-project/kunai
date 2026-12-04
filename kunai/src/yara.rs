@@ -79,9 +79,35 @@ impl DerefMut for Scanner<'_> {
 
 #[cfg(test)]
 mod test {
-    use std::io::Write;
+    use std::{io::Write, sync::mpsc, thread, time::Duration};
 
-    use super::{Scanner, SourceCode};
+    use super::{SCAN_TIMEOUT, Scanner, SourceCode};
+
+    const TICK_MARGIN: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn slow_scans_stop_at_timeout() {
+        let mut c = yara_x::Compiler::new();
+        c.add_source(
+            "rule slow { condition: for all i in (0..filesize - 1) : (for all j in (0..filesize - \
+             1) : (uint8(i) == uint8(j))) }",
+        )
+        .unwrap();
+        let scanner = Scanner::with_rules(c.build());
+        let data = vec![0u8; 100_000];
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let mut s = scanner.lock().unwrap();
+            let is_timeout = matches!(s.scan(&data), Err(yara_x::ScanError::Timeout));
+            sender.send(is_timeout).unwrap();
+        });
+
+        let is_timeout = receiver
+            .recv_timeout(SCAN_TIMEOUT + TICK_MARGIN)
+            .expect("scan did not stop at the timeout");
+        assert!(is_timeout);
+    }
 
     #[test]
     fn test_scanner() {
