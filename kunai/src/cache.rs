@@ -22,7 +22,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 use thiserror::Error;
@@ -531,8 +531,9 @@ impl MntNsRefs {
 /// a namespace exits, as an open handle keeps the namespace (and any
 /// filesystem mounted in it, like a tmpfs) alive. The LRU bound only acts as
 /// a safety net against missed exits.
-struct MntNsCache {
-    switchers: LruHashMap<Mnt, Switcher<Mnt>>,
+pub struct MntNsCache {
+    // shared so that a namespace can be used without holding the cache lock
+    switchers: LruHashMap<Mnt, Arc<Switcher<Mnt>>>,
     refs: MntNsRefs,
     // shared by all switchers so that each entry holds a single fd
     self_ns: Option<SelfNs<Mnt>>,
@@ -547,7 +548,11 @@ impl MntNsCache {
         }
     }
 
-    fn cache(&mut self, pid: i32, ns: Mnt, track: Option<ProcKey>) -> Result<(), Error> {
+    /// Opens mount namespace `ns` of process `pid`, if not already cached.
+    /// If `track` is set, the process is recorded as living in `ns` until
+    /// it is untracked, so that `ns` is released once its last tracked
+    /// process is gone.
+    pub fn cache(&mut self, pid: i32, ns: Mnt, track: Option<ProcKey>) -> Result<(), Error> {
         if let Some(unused) = track.and_then(|pk| self.refs.track(pk, ns)) {
             self.switchers.remove(&unused);
         }
@@ -558,7 +563,7 @@ impl MntNsCache {
                 None => self.self_ns.insert(SelfNs::open()?),
             };
             self.switchers
-                .insert(ns, Switcher::new(pid as u32, self_ns, &ns)?);
+                .insert(ns, Arc::new(Switcher::new(pid as u32, self_ns, &ns)?));
             debug_assert!(self.switchers.contains_key(&ns));
         }
         Ok(())
@@ -570,13 +575,19 @@ impl MntNsCache {
         }
     }
 
-    fn get(&mut self, ns: &Mnt) -> Option<&Switcher<Mnt>> {
+    fn get(&mut self, ns: &Mnt) -> Option<&Arc<Switcher<Mnt>>> {
         self.switchers.get(ns)
     }
 }
 
+/// Mount namespace cache shared with the event reader, which opens
+/// namespaces before their last process can exit.
+pub type SharedMntNsCache = Arc<Mutex<MntNsCache>>;
+
+pub const MNT_NS_LOCK_POISONED: &str = "mount namespace cache lock poisoned";
+
 pub struct Caches {
-    mnt_namespaces: MntNsCache,
+    mnt_namespaces: SharedMntNsCache,
     hashes: LruHashMap<Key, Arc<Hashes>>,
     users: LruHashMap<Key, Option<Arc<Users>>>,
     groups: LruHashMap<Key, Option<Arc<Groups>>>,
@@ -597,7 +608,7 @@ impl Caches {
     // Constructs a new Hcache
     pub fn with_max_entries(cap: usize) -> Self {
         Caches {
-            mnt_namespaces: MntNsCache::with_max_entries(NS_CACHE_SIZE),
+            mnt_namespaces: Arc::new(Mutex::new(MntNsCache::with_max_entries(NS_CACHE_SIZE))),
             users: LruHashMap::with_max_entries(NS_CACHE_SIZE),
             groups: LruHashMap::with_max_entries(NS_CACHE_SIZE),
             user_namespaces: LruHashMap::with_max_entries(NS_CACHE_SIZE),
@@ -643,13 +654,24 @@ impl Caches {
     /// process is recorded as living in `ns` until [Caches::untrack_mnt_ns],
     /// so that `ns` is released once its last tracked process is gone.
     pub fn cache_mnt_ns(&mut self, pid: i32, ns: Mnt, track: Option<ProcKey>) -> Result<(), Error> {
-        self.mnt_namespaces.cache(pid, ns, track)
+        self.mnt_namespaces
+            .lock()
+            .expect(MNT_NS_LOCK_POISONED)
+            .cache(pid, ns, track)
     }
 
     /// Forgets process `pk`, releasing its mount namespace if it was the
     /// last tracked process in it.
     pub fn untrack_mnt_ns(&mut self, pk: &ProcKey) {
-        self.mnt_namespaces.untrack(pk)
+        self.mnt_namespaces
+            .lock()
+            .expect(MNT_NS_LOCK_POISONED)
+            .untrack(pk)
+    }
+
+    /// Returns the mount namespace cache, to be shared with the event reader.
+    pub fn mnt_namespaces(&self) -> SharedMntNsCache {
+        Arc::clone(&self.mnt_namespaces)
     }
 
     /// Get the [Users] and [Groups] tables of the mount namespace `ns`, so that
@@ -792,7 +814,15 @@ impl Caches {
         ns: Mnt,
         f: impl FnOnce() -> Result<T, namespace::Error>,
     ) -> Result<T, Error> {
-        let Some(mnt_ns) = self.mnt_namespaces.get(&ns) else {
+        // the lock is released before entering, so the event reader never
+        // waits for work done in the namespace
+        let Some(mnt_ns) = self
+            .mnt_namespaces
+            .lock()
+            .expect(MNT_NS_LOCK_POISONED)
+            .get(&ns)
+            .cloned()
+        else {
             return Err(Error::UnknownMntNs(ns));
         };
 
@@ -978,6 +1008,42 @@ mod tests {
         child.wait().unwrap();
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(cache.get(&foreign).unwrap().namespace, foreign);
+    }
+
+    #[test]
+    fn mnt_ns_cache_shared_keeps_ns_of_exited_process() {
+        let (mut child, foreign) = foreign_mnt_ns_child();
+        let caches = Caches::with_max_entries(4);
+        let shared = caches.mnt_namespaces();
+
+        // the event reader opens the namespace while its process is alive
+        let res = shared
+            .lock()
+            .unwrap()
+            .cache(child.id() as i32, foreign, None);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        let mut consumer_side = caches.mnt_namespaces.lock().unwrap();
+        assert!(consumer_side.get(&foreign).is_some());
+    }
+
+    #[test]
+    fn ns_lock_released_while_in_mnt_ns() {
+        let mut caches = Caches::with_max_entries(4);
+        let ns = self_mnt_ns();
+        let shared = caches.mnt_namespaces();
+        shared
+            .lock()
+            .unwrap()
+            .cache(std::process::id() as i32, ns, None)
+            .unwrap();
+
+        // the event reader must not wait for scans running in a namespace
+        let is_unlocked = caches.in_mnt_ns(ns, || Ok(shared.try_lock().is_ok()));
+
+        assert!(is_unlocked.unwrap());
     }
 }
 
