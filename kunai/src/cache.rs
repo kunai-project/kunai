@@ -1029,6 +1029,63 @@ mod tests {
         assert!(consumer_side.get(&foreign).is_some());
     }
 
+    const USERNS_ROOT_CHILD_ENV: &str = "KUNAI_USERNS_ROOT_CHILD";
+
+    // setns needs CAP_SYS_ADMIN, so the test reruns itself as root of a new
+    // user namespace; its own mount namespace lets it switch back to it
+    fn run_as_userns_root(name: &str) {
+        let output = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("cache::tests::{name}"), "--nocapture"])
+            .env(USERNS_ROOT_CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains("1 passed;"), "{stdout}");
+    }
+
+    #[test]
+    fn mnt_ns_cache_enters_ns_after_spawning_thread() {
+        if std::env::var_os(USERNS_ROOT_CHILD_ENV).is_none() {
+            run_as_userns_root("mnt_ns_cache_enters_ns_after_spawning_thread");
+            return;
+        }
+
+        let (mut child, foreign) = foreign_mnt_ns_child();
+        let pid = child.id() as i32;
+
+        // fresh thread with its own fs_struct, like the event consumer
+        let (before, after) = thread::spawn(move || {
+            namespace::unshare(libc::CLONE_FS).unwrap();
+            let mut caches = Caches::with_max_entries(4);
+            caches.cache_mnt_ns(pid, foreign, None).unwrap();
+            let before = caches.in_mnt_ns(foreign, || Ok(()));
+
+            // like yara-x's heartbeat, started from the scanning thread on
+            // the first scan with a timeout: it shares our fs_struct
+            let (stop, wait) = std::sync::mpsc::channel::<()>();
+            let sharer = thread::spawn(move || wait.recv());
+            let after = caches.in_mnt_ns(foreign, || Ok(()));
+            drop(stop);
+            let _ = sharer.join();
+
+            (before, after)
+        })
+        .join()
+        .unwrap();
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(before.is_ok(), "{before:?}");
+        assert!(after.is_ok(), "{after:?}");
+    }
+
     #[test]
     fn ns_lock_released_while_in_mnt_ns() {
         let mut caches = Caches::with_max_entries(4);
