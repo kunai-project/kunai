@@ -111,6 +111,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - YARA scans time out after 3 seconds and report a `yara scan error:
   timeout` scan error. A slow rule or crafted file could stall event
   processing. A file that timed out is not scanned again until it changes.
+- The mount namespace of an event is opened as soon as the event is read,
+  instead of when it is processed. Under load, a process in a short-lived
+  namespace (e.g. `unshare -Urm`) could exit before its executable was
+  hashed and scanned. A process that exits before its event is read is
+  still missed: its file metadata carries an `unknown namespace` error.
 
 ### Fixed
 
