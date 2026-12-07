@@ -89,7 +89,6 @@ use tokio::{task, time};
 use kunai::cache::*;
 
 use kunai::config::{self, Config};
-use kunai::util::namespace::unshare;
 
 use communityid::{Flow, Protocol};
 
@@ -3851,10 +3850,6 @@ impl Command {
 
         // creating tokio runtime
         let runtime = builder
-            // the thread must drop CLONE_FS in order to be able to navigate in mnt namespaces
-            .on_thread_start(|| {
-                unshare(libc::CLONE_FS).expect("cannot initialize thread with unshare(CLONE_FS)")
-            })
             .enable_all()
             .build()
             .expect("cannot build tokio runtime");
