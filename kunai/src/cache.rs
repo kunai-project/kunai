@@ -1030,12 +1030,27 @@ mod tests {
     }
 
     const USERNS_ROOT_CHILD_ENV: &str = "KUNAI_USERNS_ROOT_CHILD";
+    const USERNS_ROOT_ARGS: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+
+    // unprivileged user namespaces may be disabled (sysctl, AppArmor)
+    fn can_create_userns() -> bool {
+        Command::new("unshare")
+            .args(USERNS_ROOT_ARGS)
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 
     // setns needs CAP_SYS_ADMIN, so the test reruns itself as root of a new
     // user namespace; its own mount namespace lets it switch back to it
     fn run_as_userns_root(name: &str) {
+        if !can_create_userns() {
+            eprintln!("skipping {name}: cannot create an unprivileged user namespace");
+            return;
+        }
+
         let output = Command::new("unshare")
-            .args(["--user", "--map-root-user", "--mount"])
+            .args(USERNS_ROOT_ARGS)
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", &format!("cache::tests::{name}"), "--nocapture"])
             .env(USERNS_ROOT_CHILD_ENV, "1")
