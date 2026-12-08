@@ -1,6 +1,6 @@
 #![deny(unused_imports)]
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use aya::maps::MapData;
 
 use clap::builder::styling;
@@ -2548,6 +2548,10 @@ const EVENT_HOLD: Duration = Duration::from_millis(100);
 
 const CONSUMER_QUEUE_SIZE: usize = 512;
 
+/// Number of past timestamps the consumer checks event order against.
+#[cfg(debug_assertions)]
+const ORDER_CHECK_HISTORY: usize = 30_000;
+
 /// Events waiting to be sent to the consumer, in timestamp order.
 #[derive(Default)]
 struct EventPipe {
@@ -2638,7 +2642,7 @@ impl EventProducer {
             .into_iter()
             .map(|cpu_id| perf_array.open(cpu_id, Some(page_count)))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| anyhow!("cannot open perf event buffer: {e}"))?;
+            .context("cannot open perf event buffer")?;
 
         Ok(EventProducer {
             config,
@@ -3734,9 +3738,10 @@ impl Command {
     fn inner_run(opt_ro: Option<RunOpt>, vll: VerifierLogLevel) -> anyhow::Result<()> {
         // before spawning any thread, as threads inherit it: a shutdown signal
         // delivered to a thread not blocking it would kill us without flushing
-        // the output
-        signals::block_shutdown_signals()
-            .map_err(|e| anyhow!("failed to block shutdown signals: {e}"))?;
+        // the output. Only the reader takes signals, so while none runs
+        // (startup, reload) or main still loads programs after the reader
+        // left, Ctrl-C waits and a second one can't kill us.
+        signals::block_shutdown_signals().context("failed to block shutdown signals")?;
 
         let current_kernel = Utsname::kernel_version()?;
 
@@ -3805,7 +3810,7 @@ impl Command {
         #[cfg(debug_assertions)]
         let mut last_ts = 0;
         #[cfg(debug_assertions)]
-        let mut hist = vec![];
+        let mut hist = std::collections::VecDeque::with_capacity(ORDER_CHECK_HISTORY);
         #[cfg(debug_assertions)]
         let mut last_batch = 0;
 
@@ -3830,9 +3835,8 @@ impl Command {
                     debug_assert!(hist.iter().all(|&ts| ts <= evt_ts));
                     last_ts = evt_ts;
                     last_batch = batch;
-                    // we insert at front so that we can truncate
-                    hist.insert(0, evt_ts);
-                    hist.truncate(30_000);
+                    hist.push_front(evt_ts);
+                    hist.truncate(ORDER_CHECK_HISTORY);
                 }
             };
 
@@ -3871,7 +3875,7 @@ impl Command {
 
             // a signal can't stop the reader here: in harden mode, eBPF
             // already blocks signals sent to us, even our own
-            let stop = EventFd::new().map_err(|e| anyhow!("failed to open eventfd: {e}"))?;
+            let stop = EventFd::new().context("failed to open eventfd")?;
             let reader_stop = stop.try_clone()?;
             // the reader runs while programs get attached, so that their
             // first events don't overflow the buffers
@@ -3882,10 +3886,13 @@ impl Command {
             if let Err(e) = kunai::load_and_attach_bpf(conf, kernel_syms, current_kernel, &mut bpf)
             {
                 // the reader must end before we return, as the consumer only
-                // stops once the reader dropped its sender
+                // stops once the reader dropped its sender: panicking beats
+                // returning and hanging on the consumer join
                 stop.notify().expect("failed to stop the event reader");
-                if let Ok(Err(reader_err)) = reader.join() {
-                    error!("event reader failed: {reader_err}");
+                match reader.join() {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(reader_err)) => error!("event reader failed: {reader_err}"),
+                    Err(_) => error!("event reader panicked"),
                 }
                 return Err(e);
             }
