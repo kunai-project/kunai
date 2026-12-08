@@ -62,20 +62,6 @@ sha2 = { workspace = true }
 gene = { workspace = true, features = ["uuid"] }
 gene_derive = { workspace = true }
 
-[dependencies.tokio]
-workspace = true
-features = [
-  "fs",
-  "io-util",
-  "macros",
-  "net",
-  "rt",
-  "rt-multi-thread",
-  "signal",
-  "sync",
-  "time",
-]
-
 [dev-dependencies]
 tempfile = "3.12.0"
 

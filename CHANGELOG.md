@@ -45,6 +45,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   removed; parse a DNS message with `domain_responses(&[u8])`.
 - Building from source: `xtask` and its aliases (`xrun`, `xbuild`,
   `xrelease`) are removed in favour of standard `cargo` commands.
+- The `--workers` option and the `workers` setting are removed: Kunai
+  always runs one thread reading events and one processing them. A
+  `workers` setting left in a configuration file is ignored.
 
 ### Added
 
@@ -77,6 +80,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   leader calling `pthread_exit` no longer marks the process as exited.
   Re-parenting uses the last parent the child saw.
 - File tampering errors report both the kernel and the userland values.
+- Events are read by a thread woken by the kernel instead of polling every
+  10 ms, and processed on a separate thread. Hashing and YARA scans no
+  longer delay reading, unless 512 events are already waiting to be
+  processed. An idle Kunai no longer wakes up. Events are processed 100 to
+  200 ms after they happen, so that events from different CPUs stay in
+  order.
 
 ### Security
 
@@ -121,6 +130,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `SIGTERM` (e.g. `systemctl stop`) shuts Kunai down cleanly, so buffered
   events are no longer lost.
+- Events already read when Kunai stops, or reloads after a resume from
+  suspend, are processed instead of dropped. A second `Ctrl-C` or
+  `SIGTERM` stops Kunai at once.
 - Events from Kunai's own worker threads are no longer reported.
 - Events read on different CPUs are no longer delivered out of order.
 - An event matching both a detection and a filter is printed once instead

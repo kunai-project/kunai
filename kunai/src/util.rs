@@ -18,8 +18,11 @@ pub const NS_PER_SEC: u64 = 1_000_000_000;
 pub mod account;
 pub mod bpf;
 pub mod elf;
+pub mod eventfd;
 pub mod namespace;
+pub mod poll;
 pub mod serde;
+pub mod signals;
 pub mod uname;
 pub mod uptime;
 

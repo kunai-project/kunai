@@ -244,7 +244,7 @@ where
     fn enter(&self) -> Result<(), Error> {
         if let Some(dst) = self.dst.as_ref() {
             // according to setns doc we can set nstype = 0 if we know what kind of NS we navigate into
-            setns(dst.as_raw_fd(), CLONE_NEWNS).map_err(|e| Error::enter(self.namespace, e))
+            switch_mnt_ns(dst).map_err(|e| Error::enter(self.namespace, e))
         } else {
             Ok(())
         }
@@ -254,9 +254,17 @@ where
     fn exit(&self) -> Result<(), Error> {
         if let Some(src) = self.src.as_ref() {
             // according to setns doc we can set nstype = 0 if we know what kind of NS we navigate into
-            setns(src.as_raw_fd(), CLONE_NEWNS).map_err(|e| Error::exit(self.namespace, e))
+            switch_mnt_ns(src).map_err(|e| Error::exit(self.namespace, e))
         } else {
             Ok(())
         }
     }
+}
+
+fn switch_mnt_ns(ns: &File) -> Result<(), IoError> {
+    // setns(CLONE_NEWNS) fails with EINVAL while another thread shares our
+    // fs_struct, as any thread spawned from this one does (e.g. yara-x's scan
+    // timeout thread); unsharing is a no-op when we are its only user
+    unshare(libc::CLONE_FS)?;
+    setns(ns.as_raw_fd(), CLONE_NEWNS)
 }
