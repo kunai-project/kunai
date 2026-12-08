@@ -7,14 +7,17 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use libc::{EFD_CLOEXEC, EFD_NONBLOCK};
 
+#[derive(Debug)]
 pub struct EventFd(OwnedFd);
 
 impl EventFd {
     pub fn new() -> io::Result<Self> {
+        // SAFETY: eventfd takes no pointer.
         let fd = unsafe { libc::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: fd is a valid fd just opened and owned by nobody else.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
@@ -26,6 +29,7 @@ impl EventFd {
     /// Makes the eventfd readable until [EventFd::take] is called.
     pub fn notify(&self) -> io::Result<()> {
         let one: u64 = 1;
+        // SAFETY: the kernel reads exactly size_of::<u64>() bytes from `one`.
         let rc = unsafe {
             libc::write(
                 self.0.as_raw_fd(),
@@ -42,6 +46,7 @@ impl EventFd {
     /// Resets the eventfd and returns whether it had been notified.
     pub fn take(&self) -> io::Result<bool> {
         let mut count: u64 = 0;
+        // SAFETY: the kernel writes at most size_of::<u64>() bytes to `count`.
         let rc = unsafe {
             libc::read(
                 self.0.as_raw_fd(),
