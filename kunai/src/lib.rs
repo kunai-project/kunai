@@ -105,6 +105,25 @@ fn configure_probes(
             )
         }
     }
+
+    // security_path_* hooks only exist if kernel is compiled with CONFIG_SECURITY_PATH
+    if !symbols.contains_text_symbol("security_path_rename") {
+        programs.expect_mut("fs_security_path_rename").disable();
+        warn!(
+            "file_rename events disabled: security_path_rename not found, kernel built without \
+             CONFIG_SECURITY_PATH"
+        );
+    }
+
+    if !symbols.contains_text_symbol("security_path_unlink") {
+        programs.expect_mut("fs_security_path_unlink").disable();
+        // vfs_unlink never emits an event without the path saved by security_path_unlink
+        programs.expect_mut("fs_exit_vfs_unlink").disable();
+        warn!(
+            "file_unlink events disabled: security_path_unlink not found, kernel built without \
+             CONFIG_SECURITY_PATH"
+        );
+    }
 }
 
 /// This function is responsible from loading eBPF code from a buffer

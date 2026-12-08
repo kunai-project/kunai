@@ -86,6 +86,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   processed. An idle Kunai no longer wakes up. Events are processed 100 to
   200 ms after they happen, so that events from different CPUs stay in
   order.
+- On kernels built without `CONFIG_SECURITY_PATH`, Kunai starts with a
+  warning and without `file_rename` and `file_unlink` events, instead of
+  failing to attach their probes.
 
 ### Security
 
