@@ -54,13 +54,9 @@ use lru_st::collections::LruHashSet;
 use pure_magic::MagicDb;
 use serde::{Deserialize, Serialize};
 
-use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc::error::SendError;
-use tokio::time::timeout;
-
 use std::borrow::Cow;
 use std::cmp::max;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
@@ -72,19 +68,23 @@ use std::path::{Path, PathBuf};
 
 use std::str::FromStr;
 
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use std::time::Duration;
-use std::{process, vec};
+use std::time::{self, Duration};
+use std::{process, thread, vec};
 
-use aya::{Ebpf, maps::HashMap as AyaHashMap, maps::perf::PerfEventArray, util::online_cpus};
+use aya::maps::perf::{PerfEventArray, PerfEventArrayBuffer};
+use aya::{Ebpf, maps::HashMap as AyaHashMap, util::online_cpus};
+use kunai::util::eventfd::EventFd;
+use kunai::util::{ktime_get_ns, poll, signals};
+use kunai_common::version::KernelVersion;
+use libc::c_int;
 
 use aya::VerifierLogLevel;
 
 use log::{debug, error, info, warn};
-
-use tokio::sync::{Barrier, Mutex, mpsc};
-use tokio::{task, time};
 
 use kunai::cache::*;
 
@@ -2542,17 +2542,58 @@ impl Stats {
     }
 }
 
+/// Events wait in the pipe until they are older than this, so that an event
+/// committed late to its perf buffer is still sent in order.
+const EVENT_HOLD: Duration = Duration::from_millis(100);
+
+const CONSUMER_QUEUE_SIZE: usize = 512;
+
+/// Events waiting to be sent to the consumer, in timestamp order.
+#[derive(Default)]
+struct EventPipe {
+    events: BTreeMap<(u64, u64), EbpfEvent>,
+    // only makes keys unique among equal timestamps
+    seq: u64,
+}
+
+impl EventPipe {
+    fn push(&mut self, event: EbpfEvent) {
+        self.events
+            .insert((event.info().timestamp, self.seq), event);
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Pops the oldest event if its timestamp is below `watermark`.
+    fn pop_older_than(&mut self, watermark: u64) -> Option<EbpfEvent> {
+        let oldest = self.events.first_entry()?;
+        if oldest.key().0 >= watermark {
+            return None;
+        }
+        Some(oldest.remove())
+    }
+}
+
+enum ProducerExit {
+    Reload,
+    Shutdown,
+}
+
 struct EventProducer {
     config: Config,
+    // number of the current read pass, reported in events
     batch: u64,
-    pipe: VecDeque<EbpfEvent>,
-    sender: mpsc::Sender<EbpfEvent>,
+    pipe: EventPipe,
+    sender: SyncSender<EbpfEvent>,
     filter: Filter,
     ebpf_stats_map: AyaHashMap<MapData, Type, u64>,
     stats: Stats,
-    ebpf_perf_array: PerfEventArray<MapData>,
-    tasks: Vec<tokio::task::JoinHandle<Result<(), anyhow::Error>>>,
-    stop: bool,
+    // lost count at the last loss report
+    reported_lost: u64,
+    buffers: Vec<PerfEventArrayBuffer<MapData>>,
     agent_evt_info: AgentEventInfo,
     // flag to be set when the producer needs to reload
     reload: bool,
@@ -2569,7 +2610,7 @@ impl EventProducer {
     pub fn with_params(
         bpf: &mut Ebpf,
         config: Config,
-        sender: mpsc::Sender<EbpfEvent>,
+        sender: SyncSender<EbpfEvent>,
         mnt_namespaces: cache::SharedMntNsCache,
     ) -> anyhow::Result<Self> {
         let filter = (&config).try_into()?;
@@ -2579,24 +2620,37 @@ impl EventProducer {
         )
         .map_err(|e| anyhow!("cannot convert KUNAI_STATS_MAP: {e}"))?;
 
-        let perf_array = PerfEventArray::try_from(
+        let mut perf_array = PerfEventArray::try_from(
             bpf.take_map(bpf_events::KUNAI_EVENTS_MAP)
                 .expect("cannot take KUNAI_EVENTS_MAP"),
         )
         .map_err(|e| anyhow!("cannot convert KUNAI_EVENTS_MAP: {e}"))?;
 
+        // buffers are opened before programs are attached, eBPF drops
+        // events sent to a CPU without buffer
+        let page_count = optimal_page_count(
+            PAGE_SIZE,
+            MAX_BPF_EVENT_SIZE,
+            config.max_buffered_events as usize,
+        );
+        let buffers = online_cpus()
+            .map_err(|(path, e)| anyhow!("failed to get online cpus from {path}: {e}"))?
+            .into_iter()
+            .map(|cpu_id| perf_array.open(cpu_id, Some(page_count)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow!("cannot open perf event buffer: {e}"))?;
+
         Ok(EventProducer {
             config,
-            pipe: VecDeque::new(),
+            pipe: EventPipe::default(),
             batch: 0,
             sender,
             filter,
             ebpf_stats_map: stats_map,
             stats: Stats::new(),
-            ebpf_perf_array: perf_array,
+            reported_lost: 0,
+            buffers,
             agent_evt_info: AgentEventInfo::from_procfs()?,
-            tasks: vec![],
-            stop: false,
             reload: false,
             mnt_namespaces,
         })
@@ -2605,41 +2659,17 @@ impl EventProducer {
     // Event ordering is a very important piece as it impacts on-host correlations.
     // Additionaly it is very useful as it guarantees events are printed/piped into
     // other tools in the damn good order.
-    async fn process_piped_events(&mut self) -> Result<usize, SendError<EbpfEvent>> {
-        let mut c = 0;
-        // nothing to do
-        if self.pipe.is_empty() {
-            return Ok(c);
+    fn send_events_older_than(&mut self, watermark: u64) -> anyhow::Result<()> {
+        while let Some(event) = self.pipe.pop_older_than(watermark) {
+            self.send_event(event)?;
         }
-
-        // we sort events out by timestamp
-        // this should never fail because we pushed only
-        // events for which info can be decoded
-        self.pipe
-            .make_contiguous()
-            .sort_unstable_by_key(|enc_evt| enc_evt.info().timestamp);
-
-        let current_batch = self.batch.saturating_sub(1);
-
-        while let Some(evt) = self.pipe.front() {
-            let eb = evt.info().batch;
-            // process all events but the current batch
-            if eb >= current_batch {
-                break;
-            }
-            // send event to event processor
-            self.sender
-                // unwrap cannot fail as we are sure there is an element at front
-                .send(self.pipe.pop_front().unwrap())
-                .await?;
-            c += 1;
-        }
-
-        Ok(c)
+        Ok(())
     }
 
-    async fn send_event(&self, event: EbpfEvent) -> Result<(), SendError<EbpfEvent>> {
-        self.sender.send(event).await
+    fn send_event(&self, event: EbpfEvent) -> anyhow::Result<()> {
+        self.sender
+            .send(event)
+            .map_err(|_| anyhow!("event consumer stopped"))
     }
 
     /// Opens the mount namespace of an event as soon as it is read: a busy
@@ -2669,7 +2699,7 @@ impl EventProducer {
     /// Set event batch number then pipe event
     fn pipe_event(&mut self, mut event: EbpfEvent) {
         event.set_batch(self.batch);
-        self.pipe.push_back(event);
+        self.pipe.push(event);
     }
 
     /// function used to pre-process some targetted events where time is critical and for which
@@ -2739,300 +2769,218 @@ impl EventProducer {
 
     /// this method pass through some events directly to the event processor
     /// only events that can be processed asynchronously should be passed through
-    async fn pass_through_events(&self, e: &EbpfEvent) {
+    fn pass_through_events(&self, e: &EbpfEvent) -> anyhow::Result<()> {
         match e {
             EbpfEvent::Execve(e) => {
                 for e in bpf_events::HashEvent::all_from_execve(e) {
-                    self.send_event(EbpfEvent::from(e))
-                        .await
-                        .expect("cannot send HashEvent to consumer");
+                    self.send_event(EbpfEvent::from(e))?;
                 }
             }
 
             EbpfEvent::MmapExec(e) => {
-                self.send_event(bpf_events::HashEvent::new(e.info, e.data.filename).into())
-                    .await
-                    .expect("cannot send MmapExecEvent to consumer");
+                self.send_event(bpf_events::HashEvent::new(e.info, e.data.filename).into())?;
             }
 
             _ => {}
         }
-    }
-
-    async fn produce(self) -> Arc<Mutex<Self>> {
-        let online_cpus = online_cpus().expect("failed to get online cpus");
-        let barrier = Arc::new(Barrier::new(online_cpus.len()));
-        // we choose what task will handle the reduce process (handle piped events)
-        let leader_cpu_id = online_cpus[0];
-        let config = self.config.clone();
-
-        let shared = Arc::new(Mutex::new(self));
-
-        let event_producer = Arc::clone(&shared);
-
-        let t = task::spawn(async move {
-            loop {
-                let c = event_producer.lock().await.process_piped_events().await?;
-
-                // we break the loop if producer is stopped
-                if event_producer.lock().await.stop {
-                    break;
-                }
-
-                // we adapt sleep time when load increases
-                let millis = match c {
-                    0..=500 => 100,
-                    501..=1000 => 50,
-                    1001.. => 25,
-                };
-
-                tokio::time::sleep(Duration::from_millis(millis)).await;
-            }
-
-            Ok::<_, anyhow::Error>(())
-        });
-
-        shared.lock().await.tasks.push(t);
-
-        for cpu_id in online_cpus {
-            // open a separate perf buffer for each cpu
-            let mut perf_array = shared
-                .lock()
-                .await
-                .ebpf_perf_array
-                .open(
-                    cpu_id,
-                    Some(optimal_page_count(
-                        PAGE_SIZE,
-                        MAX_BPF_EVENT_SIZE,
-                        config.max_buffered_events as usize,
-                    )),
-                )
-                .expect("cannot open perf event buffer");
-            let event_producer = Arc::clone(&shared);
-            let bar = Arc::clone(&barrier);
-            let max_buffered_events = config.max_buffered_events as usize;
-
-            // process each perf buffer in a separate task
-            let t = task::spawn(async move {
-                let mut queue = VecDeque::with_capacity(max_buffered_events);
-
-                let timeout = time::Duration::from_millis(10);
-                // serves as error display decision
-                let mut last_lost_cnt = 0;
-                // the barrier keeps readers in lockstep so this local counter
-                // is the global round, unlike ep.batch which the leader may
-                // not have updated yet when other readers start a new round
-                let mut round = 0u64;
-
-                loop {
-                    let mut read_count = 0u64;
-                    let mut lost_count = 0u64;
-
-                    if perf_array.readable() {
-                        perf_array.for_each(|event| match event {
-                            aya::maps::perf::PerfEvent::Sample { head, tail } => {
-                                if let Ok(evt) = EbpfEvent::from_sample(head, tail)
-                                    .inspect_err(|e| error!("failed at decoding ebpf event: {e}"))
-                                {
-                                    queue.push_front(evt);
-                                }
-
-                                read_count += 1;
-                            }
-                            aya::maps::perf::PerfEvent::Lost { count } => {
-                                lost_count += count;
-                            }
-                        });
-                    }
-
-                    // checking out lost events
-                    if lost_count > 0 || read_count > 0 {
-                        {
-                            let mut ep = event_producer.lock().await;
-                            // update event statistics
-                            ep.stats.update(read_count, lost_count);
-                            // borrow stats
-                            let stats = &ep.stats;
-
-                            // only show error in leader cpu if needed
-                            if cpu_id == leader_cpu_id && stats.lost > last_lost_cnt {
-                                // easy way to create a top most frequent
-                                let mut tree = BTreeMap::new();
-                                for ty in Type::variants() {
-                                    if ty.is_configurable() {
-                                        tree.insert(
-                                            ep.ebpf_stats_map.get(&ty, 0).unwrap_or_default(),
-                                            ty,
-                                        );
-                                    }
-                                }
-                                // take top 5 most frequent events
-                                let top = tree
-                                    .iter()
-                                    .rev()
-                                    .take(5)
-                                    .map(|(c, t)| format!("{t}={c}"))
-                                    .collect::<Vec<String>>()
-                                    .join(", ");
-
-                                error!(
-                                    "some events have been lost in the way from kernel read={} \
-                                     lost={} loss-ratio={:.2}% eps={:.2}: consider event \
-                                     filtering out and/or increase the number of buffered events \
-                                     in configuration. Filtering hints, most frequent events: \
-                                     {top} ",
-                                    stats.read,
-                                    stats.lost,
-                                    stats.percent_loss(),
-                                    stats.eps()
-                                );
-
-                                // used to prevent borrow checker to
-                                // kick in in next block
-                                let lost = stats.lost;
-
-                                // we pipe a data loss event to bubble up info in kunai logs
-                                if let Ok(loss_evt) = ep
-                                    .agent_evt_info
-                                    .new_event_with_data(
-                                        Type::Loss,
-                                        bpf_events::LossData {
-                                            read: stats.read,
-                                            lost: stats.lost,
-                                            eps: stats.eps(),
-                                        },
-                                    )
-                                    .inspect_err(|e| {
-                                        error!("failed to create data loss event: {e}")
-                                    })
-                                {
-                                    // we pipe data loss event
-                                    let mut loss_evt = EbpfEvent::from(loss_evt);
-                                    loss_evt.set_batch(round);
-                                    ep.pipe.push_back(loss_evt);
-                                }
-
-                                // update last_lost for future error display decision
-                                last_lost_cnt = lost;
-                                // drop producer
-                            }
-                        }
-                    }
-
-                    while let Some(mut evt) = queue.pop_back() {
-                        let mut ep = event_producer.lock().await;
-
-                        // we set the proper batch number
-                        evt.set_batch(round);
-
-                        // verify that we filter properly kunai events in eBPF
-                        // eBPF logs are not filtered and may come from kunai
-                        debug_assert!(
-                            evt.info().etype == Type::Log
-                                || evt.info().process.tgid as u32 != process::id(),
-                            "kunai event should not reach userland"
-                        );
-
-                        // pre-processing events
-                        // we eventually change event type in this function
-                        // example: Execve -> ExecveScript if necessary
-                        // when the function returns true event doesn't need to go further
-                        if ep.process_time_critical(&mut evt) {
-                            continue;
-                        }
-
-                        // before anything waiting on the consumer
-                        ep.cache_namespace(evt.info());
-
-                        // passing through some events directly to the consumer
-                        // this is mostly usefull for correlation purposes
-                        ep.pass_through_events(&evt).await;
-
-                        // we must get the event type here because we eventually changed it
-                        // info_unchecked can be used here as we are sure info is valid
-                        let etype = evt.info().etype;
-
-                        // filtering out unwanted events but let Execve/Clone go as those are used
-                        // for correlation on consumer side.
-                        if ep.filter.is_disabled(etype)
-                            && !matches!(
-                                etype,
-                                Type::Execve
-                                | Type::ExecveScript
-                                | Type::Clone
-                                // exit and exit_group are used to cleanup hashmap
-                                | Type::Exit
-                                | Type::ExitGroup
-                            )
-                        {
-                            continue;
-                        }
-
-                        ep.pipe.push_back(evt);
-                    }
-
-                    // all threads wait here after some events have been collected
-                    bar.wait().await;
-                    round += 1;
-
-                    // publishing completed rounds for the flush task, lagging is harmless
-                    if cpu_id == leader_cpu_id {
-                        event_producer.lock().await.batch = round;
-                    }
-
-                    // we break the loop if processor is stopped
-                    if event_producer.lock().await.stop {
-                        break;
-                    }
-
-                    if read_count == 0 {
-                        time::sleep(timeout).await;
-                    }
-
-                    if queue.capacity() > max_buffered_events {
-                        queue.shrink_to(max_buffered_events);
-                    }
-                }
-
-                #[allow(unreachable_code)]
-                Ok::<_, anyhow::Error>(())
-            });
-
-            shared.lock().await.tasks.push(t);
-        }
-
-        shared
-    }
-
-    fn stop(&mut self) {
-        self.stop = true
-    }
-
-    fn is_finished(&self) -> bool {
-        self.tasks.iter().all(|t| t.is_finished())
-    }
-
-    async fn join(&mut self) -> anyhow::Result<()> {
-        for t in self.tasks.iter_mut() {
-            if t.is_finished() {
-                t.await??;
-            }
-        }
         Ok(())
     }
 
-    async fn arc_join(arc: &Arc<Mutex<Self>>, sleep: Duration) -> anyhow::Result<()> {
+    /// Reads events until a shutdown signal, a write to `stop` or a reload
+    /// request, then sends every event left in the pipe.
+    fn run(mut self, stop: EventFd) -> anyhow::Result<ProducerExit> {
+        let signalfd =
+            signals::shutdown_signalfd().map_err(|e| anyhow!("failed to open signalfd: {e}"))?;
+        // we sleep until new events or a stop request
+        let mut poll_fds: Vec<libc::pollfd> = self
+            .buffers
+            .iter()
+            .map(|buffer| buffer.as_raw_fd())
+            .chain([signalfd.as_raw_fd(), stop.as_raw_fd()])
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let hold_ns = EVENT_HOLD.as_nanos() as u64;
+        let max_read = self.buffers.len() * self.config.max_buffered_events as usize;
+        let mut read = Vec::with_capacity(max_read);
+        let mut has_signal = false;
+        let mut is_stopped = false;
+
         loop {
-            // drop lock  before sleep
-            {
-                if arc.lock().await.is_finished() {
-                    break;
-                }
+            // every buffer is read after this time, so the pipe holds every
+            // event older than it, unless the event took more than the hold
+            // to reach its buffer
+            let read_start = ktime_get_ns()?;
+            self.read_buffers(&mut read)?;
+            read.shrink_to(max_read);
+            if has_signal || is_stopped || self.reload {
+                break;
             }
-            time::sleep(sleep).await;
+            self.send_events_older_than(read_start.saturating_sub(hold_ns))?;
+
+            let timeout_ms = if self.pipe.is_empty() {
+                poll::NO_TIMEOUT
+            } else {
+                EVENT_HOLD.as_millis() as c_int
+            };
+            poll::wait_readable(&mut poll_fds, timeout_ms)?;
+            has_signal = signals::take_shutdown_signals(&signalfd)?;
+            is_stopped = stop.take()?;
         }
-        arc.lock().await.join().await
+
+        // a signal pending during a reload wins over the reload
+        let has_signal = has_signal || signals::take_shutdown_signals(&signalfd)?;
+        if has_signal {
+            // a second signal kills us, even if the flush below blocks
+            signals::unblock_shutdown_signals()?;
+        }
+        self.send_events_older_than(u64::MAX)?;
+
+        if self.reload && !has_signal {
+            return Ok(ProducerExit::Reload);
+        }
+        Ok(ProducerExit::Shutdown)
+    }
+
+    /// Reads every buffer, not only the ready ones: ordering relies on all of
+    /// them being read after the pass started.
+    fn read_buffers(&mut self, read: &mut Vec<EbpfEvent>) -> anyhow::Result<()> {
+        let mut read_count = 0u64;
+        let mut lost_count = 0u64;
+
+        // events are copied out before being processed, as aya frees buffer
+        // space only once for_each returns
+        for buffer in self.buffers.iter_mut() {
+            if !buffer.readable() {
+                continue;
+            }
+            buffer.for_each(|event| match event {
+                aya::maps::perf::PerfEvent::Sample { head, tail } => {
+                    if let Ok(evt) = EbpfEvent::from_sample(head, tail)
+                        .inspect_err(|e| error!("failed at decoding ebpf event: {e}"))
+                    {
+                        read.push(evt);
+                    }
+                    read_count += 1;
+                }
+                aya::maps::perf::PerfEvent::Lost { count } => {
+                    lost_count += count;
+                }
+            });
+        }
+
+        if read_count > 0 || lost_count > 0 {
+            self.stats.update(read_count, lost_count);
+            self.report_loss();
+        }
+
+        for evt in read.drain(..) {
+            self.handle_read_event(evt)?;
+        }
+        self.batch += 1;
+        Ok(())
+    }
+
+    fn handle_read_event(&mut self, mut evt: EbpfEvent) -> anyhow::Result<()> {
+        evt.set_batch(self.batch);
+
+        // verify that we filter properly kunai events in eBPF
+        // eBPF logs are not filtered and may come from kunai
+        debug_assert!(
+            evt.info().etype == Type::Log || evt.info().process.tgid as u32 != process::id(),
+            "kunai event should not reach userland"
+        );
+
+        // pre-processing events
+        // we eventually change event type in this function
+        // example: Execve -> ExecveScript if necessary
+        // when the function returns true event doesn't need to go further
+        if self.process_time_critical(&mut evt) {
+            return Ok(());
+        }
+
+        // before anything waiting on the consumer
+        self.cache_namespace(evt.info());
+
+        // passing through some events directly to the consumer
+        // this is mostly usefull for correlation purposes
+        self.pass_through_events(&evt)?;
+
+        // we must get the event type here because we eventually changed it
+        let etype = evt.info().etype;
+
+        // filtering out unwanted events but let Execve/Clone go as those are used
+        // for correlation on consumer side.
+        if self.filter.is_disabled(etype)
+            && !matches!(
+                etype,
+                Type::Execve
+                | Type::ExecveScript
+                | Type::Clone
+                // exit and exit_group are used to cleanup hashmap
+                | Type::Exit
+                | Type::ExitGroup
+            )
+        {
+            return Ok(());
+        }
+
+        self.pipe.push(evt);
+        Ok(())
+    }
+
+    /// Logs and pipes a loss event when events were lost since the last report.
+    fn report_loss(&mut self) {
+        let stats = &self.stats;
+        if stats.lost <= self.reported_lost {
+            return;
+        }
+
+        // easy way to create a top most frequent
+        let mut tree = BTreeMap::new();
+        for ty in Type::variants() {
+            if ty.is_configurable() {
+                tree.insert(self.ebpf_stats_map.get(&ty, 0).unwrap_or_default(), ty);
+            }
+        }
+        // take top 5 most frequent events
+        let top = tree
+            .iter()
+            .rev()
+            .take(5)
+            .map(|(c, t)| format!("{t}={c}"))
+            .collect::<Vec<String>>()
+            .join(", ");
+
+        error!(
+            "some events have been lost in the way from kernel read={} lost={} loss-ratio={:.2}% \
+             eps={:.2}: consider event filtering out and/or increase the number of buffered \
+             events in configuration. Filtering hints, most frequent events: {top} ",
+            stats.read,
+            stats.lost,
+            stats.percent_loss(),
+            stats.eps()
+        );
+        self.reported_lost = stats.lost;
+
+        // we pipe a data loss event to bubble up info in kunai logs
+        if let Ok(loss_evt) = self
+            .agent_evt_info
+            .new_event_with_data(
+                Type::Loss,
+                bpf_events::LossData {
+                    read: stats.read,
+                    lost: stats.lost,
+                    eps: stats.eps(),
+                },
+            )
+            .inspect_err(|e| error!("failed to create data loss event: {e}"))
+        {
+            self.pipe_event(EbpfEvent::from(loss_evt));
+        }
     }
 }
 
@@ -3182,12 +3130,6 @@ struct RunOpt {
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Number of worker threads used by kunai. By default kunai runs
-    /// in a single threaded mode. If you want to use all available
-    /// threads, set this option to 0.
-    #[arg(short, long)]
-    workers: Option<usize>,
-
     /// Harden Kunai at runtime by preventing process tampering attempts.
     /// If Kunai is run as a service, the only way to stop it may be
     /// to disable the service and then reboot the machine.
@@ -3246,11 +3188,6 @@ impl TryFrom<RunOpt> for Config {
 
         if let Some(conf_file) = opt.config {
             conf = serde_yaml::from_str(&std::fs::read_to_string(conf_file)?)?;
-        }
-
-        // command line supersedes configuration
-        if let Some(workers) = opt.workers {
-            conf.workers = Some(workers);
         }
 
         // supersedes configuration
@@ -3796,6 +3733,12 @@ impl Command {
     }
 
     fn inner_run(opt_ro: Option<RunOpt>, vll: VerifierLogLevel) -> anyhow::Result<()> {
+        // before spawning any thread, as threads inherit it: a shutdown signal
+        // delivered to a thread not blocking it would kill us without flushing
+        // the output
+        signals::block_shutdown_signals()
+            .map_err(|e| anyhow!("failed to block shutdown signals: {e}"))?;
+
         let current_kernel = Utsname::kernel_version()?;
 
         let conf: Config = match opt_ro {
@@ -3831,153 +3774,133 @@ impl Command {
             }
         }
 
-        // create the tokio runtime builder
-        let mut builder = {
-            match conf.workers {
-                Some(workers) => {
-                    let mut b = tokio::runtime::Builder::new_multi_thread();
-                    // if number of workers is positive we set desired
-                    // number of workers. If not tokio default will be
-                    // taken (i.e. number of available threads).
-                    if workers > 0 {
-                        b.worker_threads(workers);
-                    }
-                    b
-                }
-                None => tokio::runtime::Builder::new_current_thread(),
-            }
-        };
+        let (sender, receiver) = mpsc::sync_channel::<EbpfEvent>(CONSUMER_QUEUE_SIZE);
 
-        // creating tokio runtime
-        let runtime = builder
-            .enable_all()
-            .build()
-            .expect("cannot build tokio runtime");
-
-        // we start event reader and event processor before loading the programs
-        // if we load the programs first we might have some event lost errors
-        let (sender, mut receiver) = mpsc::channel::<EbpfEvent>(512);
-
-        // we start consumer
-        let mut cons = EventConsumer::with_config(conf.clone())?;
+        let cons = EventConsumer::with_config(conf.clone())?;
         let mnt_namespaces = cons.sink.caches.mnt_namespaces();
-        let mut cons_task = runtime.spawn(async move {
+        let consumer = thread::Builder::new()
+            .name("kunai-consumer".into())
+            .spawn(move || Self::consume(cons, receiver))?;
+
+        info!("Waiting for Ctrl-C...");
+        let res = Self::produce(
+            &conf,
+            current_kernel,
+            &kernel_syms,
+            vll,
+            &sender,
+            &mnt_namespaces,
+        );
+
+        // the consumer stops once it has handled every event sent
+        drop(sender);
+        // a shutdown signal now kills us, even if the consumer is stuck
+        signals::unblock_shutdown_signals()
+            .map_err(|e| anyhow!("failed to unblock shutdown signals: {e}"))?;
+        consumer
+            .join()
+            .map_err(|_| anyhow!("event consumer panicked"))?;
+        res
+    }
+
+    fn consume(mut cons: EventConsumer, receiver: Receiver<EbpfEvent>) {
+        #[cfg(debug_assertions)]
+        let mut last_ts = 0;
+        #[cfg(debug_assertions)]
+        let mut hist = vec![];
+        #[cfg(debug_assertions)]
+        let mut last_batch = 0;
+
+        while let Ok(evt) = receiver.recv() {
+            // this is a debug_assertion testing that events arrive in
+            // the order they were generated in eBPF. At this time
+            // encoded event's timestamp is the one generated in eBPF
             #[cfg(debug_assertions)]
-            let mut last_ts = 0;
-            #[cfg(debug_assertions)]
-            let mut hist = vec![];
-            #[cfg(debug_assertions)]
-            let mut last_batch = 0;
-
-            while let Some(evt) = receiver.recv().await {
-                // this is a debug_assertion testing that events arrive in
-                // the order they were generated in eBPF. At this time
-                // encoded event's timestamp is the one generated in eBPF
-                #[cfg(debug_assertions)]
-                {
-                    let info = evt.info();
-                    // we skip correlation (passe through events)
-                    if !matches!(info.etype, Type::CacheHash) {
-                        let evt_ts = info.timestamp;
-                        let batch = info.batch;
-                        debug_assert!(
-                            evt_ts >= last_ts,
-                            "last={last_ts} (batch={last_batch}) > current={evt_ts} \
-                             (batch={batch}) event={}",
-                            info.etype.as_str()
-                        );
-                        // all historical ts must be smaller than current
-                        debug_assert!(hist.iter().all(|&ts| ts <= evt_ts));
-                        last_ts = evt_ts;
-                        last_batch = batch;
-                        // we insert at front so that we can truncate
-                        hist.insert(0, evt_ts);
-                        hist.truncate(30_000);
-                    }
-                };
-
-                cons.handle_event(evt);
-            }
-
-            Ok::<(), anyhow::Error>(())
-        });
-
-        runtime.block_on(async move {
-            // we spawn a task to reload producer when needed
-            let main = async move {
-                loop {
-                    info!("Starting event producer");
-                    // we start producer
-                    let mut bpf = kunai::prepare_bpf(current_kernel, &kernel_syms, &conf, vll)?;
-                    let mut prod = EventProducer::with_params(
-                        &mut bpf,
-                        conf.clone(),
-                        sender.clone(),
-                        Arc::clone(&mnt_namespaces),
-                    )?;
-
-                    // we create and pipe a start event
-                    if let Ok(start) = prod
-                        .agent_evt_info
-                        .new_event_with_data(Type::Start, ())
-                        .inspect_err(|e| error!("failed at generating start event: {e}"))
-                    {
-                        prod.pipe_event(EbpfEvent::Start(Box::new(start)));
-                    }
-
-                    let arc_prod = prod.produce().await;
-
-                    // we load and attach bpf programs
-                    kunai::load_and_attach_bpf(&conf, &kernel_syms, current_kernel, &mut bpf)?;
-
-                    loop {
-                        // block make sure lock is dropped before sleeping
-                        if arc_prod.lock().await.reload {
-                            info!("Reloading event producer");
-                            arc_prod.lock().await.stop();
-                            // we wait for event producer to be ready
-                            EventProducer::arc_join(&arc_prod, Duration::from_millis(500)).await?;
-
-                            // we do not need to unload programs as this will be done at drop
-                            break;
-                        }
-
-                        // we check if task spawned by consumer failed
-                        // if yes we make it panic
-                        let cons = &mut cons_task;
-                        if let Ok(res) = timeout(Duration::from_nanos(1), cons).await {
-                            res.unwrap().unwrap();
-                        }
-
-                        // we check if a task spawned by the producer failed
-                        // if yes we make it panic
-                        for t in arc_prod.lock().await.tasks.iter_mut() {
-                            // we go really quick on awaiting as
-                            // we just wanna know if the task failed
-                            if let Ok(res) = timeout(Duration::from_nanos(1), t).await {
-                                res.unwrap().unwrap();
-                            }
-                        }
-
-                        time::sleep(Duration::from_millis(500)).await;
-                    }
+            {
+                let info = evt.info();
+                // we skip correlation (passe through events)
+                if !matches!(info.etype, Type::CacheHash) {
+                    let evt_ts = info.timestamp;
+                    let batch = info.batch;
+                    debug_assert!(
+                        evt_ts >= last_ts,
+                        "last={last_ts} (batch={last_batch}) > current={evt_ts} (batch={batch}) \
+                         event={}",
+                        info.etype.as_str()
+                    );
+                    // all historical ts must be smaller than current
+                    debug_assert!(hist.iter().all(|&ts| ts <= evt_ts));
+                    last_ts = evt_ts;
+                    last_batch = batch;
+                    // we insert at front so that we can truncate
+                    hist.insert(0, evt_ts);
+                    hist.truncate(30_000);
                 }
-
-                #[allow(unreachable_code)]
-                Ok::<_, anyhow::Error>(())
             };
 
-            // SIGTERM (e.g. systemctl stop) must end like Ctrl-C so that
-            // Drop runs and buffered output gets flushed
-            let mut sigterm = signal(SignalKind::terminate())?;
+            cons.handle_event(evt);
+        }
+    }
 
-            info!("Waiting for Ctrl-C...");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => Ok(()),
-                _ = sigterm.recv() => Ok(()),
-                res = main => res
+    /// Runs the event producer until a shutdown signal, reloading it when it
+    /// asks for it.
+    fn produce(
+        conf: &Config,
+        current_kernel: KernelVersion,
+        kernel_syms: &KernelSymbols,
+        vll: VerifierLogLevel,
+        sender: &SyncSender<EbpfEvent>,
+        mnt_namespaces: &cache::SharedMntNsCache,
+    ) -> anyhow::Result<()> {
+        loop {
+            info!("Starting event producer");
+            let mut bpf = kunai::prepare_bpf(current_kernel, kernel_syms, conf, vll)?;
+            let mut prod = EventProducer::with_params(
+                &mut bpf,
+                conf.clone(),
+                sender.clone(),
+                Arc::clone(mnt_namespaces),
+            )?;
+
+            // we create and pipe a start event
+            if let Ok(start) = prod
+                .agent_evt_info
+                .new_event_with_data(Type::Start, ())
+                .inspect_err(|e| error!("failed at generating start event: {e}"))
+            {
+                prod.pipe_event(EbpfEvent::Start(Box::new(start)));
             }
-        })
+
+            // a signal can't stop the reader here: in harden mode, eBPF
+            // already blocks signals sent to us, even our own
+            let stop = EventFd::new().map_err(|e| anyhow!("failed to open eventfd: {e}"))?;
+            let reader_stop = stop.try_clone()?;
+            // the reader runs while programs get attached, so that their
+            // first events don't overflow the buffers
+            let reader = thread::Builder::new()
+                .name("kunai-reader".into())
+                .spawn(move || prod.run(reader_stop))?;
+
+            if let Err(e) = kunai::load_and_attach_bpf(conf, kernel_syms, current_kernel, &mut bpf)
+            {
+                // the reader must end before we return, as the consumer only
+                // stops once the reader dropped its sender
+                stop.notify().expect("failed to stop the event reader");
+                if let Ok(Err(reader_err)) = reader.join() {
+                    error!("event reader failed: {reader_err}");
+                }
+                return Err(e);
+            }
+
+            let exit = reader
+                .join()
+                .map_err(|_| anyhow!("event reader panicked"))??;
+            match exit {
+                // programs are detached when bpf is dropped
+                ProducerExit::Reload => info!("Reloading event producer"),
+                ProducerExit::Shutdown => return Ok(()),
+            }
+        }
     }
 
     fn run(opt_ro: Option<RunOpt>, vll: VerifierLogLevel) -> anyhow::Result<()> {
@@ -4571,6 +4494,45 @@ mod tests {
             },
             data: Default::default(),
         }))
+    }
+
+    fn event_at(timestamp: u64) -> EbpfEvent {
+        let mut event = prctl_event(TaskInfo::default());
+        event.info_mut().timestamp = timestamp;
+        event
+    }
+
+    fn pop_timestamps(pipe: &mut EventPipe, watermark: u64) -> Vec<u64> {
+        let mut timestamps = vec![];
+        while let Some(event) = pipe.pop_older_than(watermark) {
+            timestamps.push(event.info().timestamp);
+        }
+        timestamps
+    }
+
+    #[test]
+    fn pipe_releases_only_events_older_than_watermark_in_order() {
+        let mut pipe = EventPipe::default();
+        for ts in [30, 10, 20, 40] {
+            pipe.push(event_at(ts));
+        }
+
+        assert_eq!(pop_timestamps(&mut pipe, 30), vec![10, 20]);
+        assert_eq!(pop_timestamps(&mut pipe, 30), Vec::<u64>::new());
+
+        // an event read later but older than what is left goes first
+        pipe.push(event_at(25));
+        assert_eq!(pop_timestamps(&mut pipe, u64::MAX), vec![25, 30, 40]);
+        assert!(pipe.is_empty());
+    }
+
+    #[test]
+    fn pipe_keeps_events_with_equal_timestamps() {
+        let mut pipe = EventPipe::default();
+        pipe.push(event_at(10));
+        pipe.push(event_at(10));
+
+        assert_eq!(pop_timestamps(&mut pipe, u64::MAX), vec![10, 10]);
     }
 
     // the only possible kill victim is a child owned by the test

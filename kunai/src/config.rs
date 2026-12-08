@@ -78,7 +78,6 @@ pub struct Config {
     pub host_uuid: uuid::Uuid,
     pub max_buffered_events: u16,
     pub max_eps_fs: Option<u64>,
-    pub workers: Option<usize>,
     pub send_data_min_len: Option<u64>,
     pub harden: bool,
     pub force_load: bool,
@@ -107,7 +106,6 @@ impl Default for Config {
             max_buffered_events: DEFAULT_MAX_BUFFERED_EVENTS,
             // this x2 rule generally works for small values of max_buffered_events
             max_eps_fs: Some(DEFAULT_MAX_BUFFERED_EVENTS as u64 * 2),
-            workers: None,
             send_data_min_len: None,
             harden: false,
             force_load: false,
