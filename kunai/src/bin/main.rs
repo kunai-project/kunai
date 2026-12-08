@@ -2789,8 +2789,7 @@ impl EventProducer {
     /// Reads events until a shutdown signal, a write to `stop` or a reload
     /// request, then sends every event left in the pipe.
     fn run(mut self, stop: EventFd) -> anyhow::Result<ProducerExit> {
-        let signalfd =
-            signals::shutdown_signalfd().map_err(|e| anyhow!("failed to open signalfd: {e}"))?;
+        let signalfd = signals::SignalFd::new().context("failed to open signalfd")?;
         // we sleep until new events or a stop request
         let mut poll_fds: Vec<libc::pollfd> = self
             .buffers
@@ -2827,12 +2826,12 @@ impl EventProducer {
                 EVENT_HOLD.as_millis() as c_int
             };
             poll::wait_readable(&mut poll_fds, timeout_ms)?;
-            has_signal = signals::take_shutdown_signals(&signalfd)?;
+            has_signal = signalfd.take()?;
             is_stopped = stop.take()?;
         }
 
         // a signal pending during a reload wins over the reload
-        let has_signal = has_signal || signals::take_shutdown_signals(&signalfd)?;
+        let has_signal = has_signal || signalfd.take()?;
         if has_signal {
             // a second signal kills us, even if the flush below blocks
             signals::unblock_shutdown_signals()?;
@@ -3795,8 +3794,7 @@ impl Command {
         // the consumer stops once it has handled every event sent
         drop(sender);
         // a shutdown signal now kills us, even if the consumer is stuck
-        signals::unblock_shutdown_signals()
-            .map_err(|e| anyhow!("failed to unblock shutdown signals: {e}"))?;
+        signals::unblock_shutdown_signals().context("failed to unblock shutdown signals")?;
         consumer
             .join()
             .map_err(|_| anyhow!("event consumer panicked"))?;
