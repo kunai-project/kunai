@@ -940,11 +940,29 @@ mod tests {
         Mnt::from_pid::<Mnt>(std::process::id()).unwrap()
     }
 
+    const USERNS_ROOT_ARGS: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+
+    // unprivileged user namespaces may be disabled (sysctl, AppArmor)
+    fn can_create_userns() -> bool {
+        Command::new("unshare")
+            .args(USERNS_ROOT_ARGS)
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     // Rootless child living in its own mount namespace, the user namespace
-    // is only there to allow unsharing the mount namespace.
-    fn foreign_mnt_ns_child() -> (Child, Mnt) {
+    // is only there to allow unsharing the mount namespace. None when user
+    // namespaces can't be created, so that callers skip.
+    fn foreign_mnt_ns_child() -> Option<(Child, Mnt)> {
+        if !can_create_userns() {
+            eprintln!("skipping: cannot create an unprivileged user namespace");
+            return None;
+        }
+
         let mut child = Command::new("unshare")
-            .args(["--user", "--map-root-user", "--mount", "sleep", "30"])
+            .args(USERNS_ROOT_ARGS)
+            .args(["sleep", "30"])
             .spawn()
             .unwrap();
         let deadline = Instant::now() + FOREIGN_NS_TIMEOUT;
@@ -966,7 +984,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        (child, foreign)
+        Some((child, foreign))
     }
 
     #[test]
@@ -984,7 +1002,9 @@ mod tests {
 
     #[test]
     fn mnt_ns_cache_rejects_foreign_ns_under_other_key() {
-        let (mut child, foreign) = foreign_mnt_ns_child();
+        let Some((mut child, foreign)) = foreign_mnt_ns_child() else {
+            return;
+        };
         let mut cache = MntNsCache::with_max_entries(4);
         let expected = self_mnt_ns();
 
@@ -999,7 +1019,9 @@ mod tests {
 
     #[test]
     fn mnt_ns_cache_accepts_matching_foreign_ns() {
-        let (mut child, foreign) = foreign_mnt_ns_child();
+        let Some((mut child, foreign)) = foreign_mnt_ns_child() else {
+            return;
+        };
         let mut cache = MntNsCache::with_max_entries(4);
 
         let res = cache.cache(child.id() as i32, foreign, None);
@@ -1012,7 +1034,9 @@ mod tests {
 
     #[test]
     fn mnt_ns_cache_shared_keeps_ns_of_exited_process() {
-        let (mut child, foreign) = foreign_mnt_ns_child();
+        let Some((mut child, foreign)) = foreign_mnt_ns_child() else {
+            return;
+        };
         let caches = Caches::with_max_entries(4);
         let shared = caches.mnt_namespaces();
 
@@ -1030,16 +1054,6 @@ mod tests {
     }
 
     const USERNS_ROOT_CHILD_ENV: &str = "KUNAI_USERNS_ROOT_CHILD";
-    const USERNS_ROOT_ARGS: [&str; 3] = ["--user", "--map-root-user", "--mount"];
-
-    // unprivileged user namespaces may be disabled (sysctl, AppArmor)
-    fn can_create_userns() -> bool {
-        Command::new("unshare")
-            .args(USERNS_ROOT_ARGS)
-            .arg("true")
-            .status()
-            .is_ok_and(|status| status.success())
-    }
 
     // setns needs CAP_SYS_ADMIN, so the test reruns itself as root of a new
     // user namespace; its own mount namespace lets it switch back to it
@@ -1072,7 +1086,9 @@ mod tests {
             return;
         }
 
-        let (mut child, foreign) = foreign_mnt_ns_child();
+        // skipping here would let the parent report a pass
+        let (mut child, foreign) =
+            foreign_mnt_ns_child().expect("cannot create a nested user namespace");
         let pid = child.id() as i32;
 
         // fresh thread with its own fs_struct, like the event consumer
