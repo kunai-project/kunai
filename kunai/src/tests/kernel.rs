@@ -35,7 +35,12 @@ fn mount(src: &str, target: &str, filesystem_type: &str) -> anyhow::Result<()> {
     };
 
     if result != 0 {
-        return Err(anyhow!("failed to mount sysfs"));
+        return Err(anyhow!(
+            "failed to mount {} on {}: {}",
+            filesystem_type.to_string_lossy(),
+            target.to_string_lossy(),
+            std::io::Error::last_os_error()
+        ));
     }
 
     Ok(())
@@ -55,6 +60,9 @@ fn integration() -> anyhow::Result<()> {
     mount("none", "/sys/kernel/tracing", "tracefs")?;
     info!("mounting securityfs");
     mount("none", "/sys/kernel/security", "securityfs")?;
+    info!("mounting procfs");
+    std::fs::create_dir_all("/proc")?;
+    mount("none", "/proc", "proc")?;
 
     let mut conf = Config::default_hardened();
 
@@ -70,7 +78,7 @@ fn integration() -> anyhow::Result<()> {
         }
     }
 
-    let kernel_syms = KernelSymbols::from_sys().unwrap_or_default();
+    let kernel_syms = KernelSymbols::from_sys()?;
 
     // we have lsm loading failure under aarch64 for kernel < 6.4.x
     // https://blog.exein.io/exploring-bpf-lsm-support-on-aarch64-with-ftrace/
