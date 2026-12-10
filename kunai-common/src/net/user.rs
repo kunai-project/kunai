@@ -7,7 +7,8 @@ impl From<SockAddr> for IpAddr {
     fn from(value: SockAddr) -> Self {
         match value.ty {
             IpType::V4 => IpAddr::V4(Ipv4Addr::from(value.data[0])),
-            IpType::V6 => IpAddr::V6(Ipv6Addr::from(value.ip())),
+            // dual-stack sockets talking to IPv4 peers hold mapped addresses (::ffff:a.b.c.d)
+            IpType::V6 => IpAddr::V6(Ipv6Addr::from(value.ip())).to_canonical(),
         }
     }
 }
