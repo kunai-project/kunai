@@ -949,7 +949,6 @@ def_user_data!(
         pub src: SockAddr,
         pub dst: NetworkInfo,
         pub community_id: String,
-        pub connected: bool,
     }
 );
 

@@ -10,5 +10,4 @@ pub struct ConnectData {
     pub socket: SocketInfo,
     pub src: SockAddr,
     pub dst: SockAddr,
-    pub connected: bool,
 }

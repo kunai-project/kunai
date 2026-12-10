@@ -1764,7 +1764,6 @@ dependencies = [
  "aya-ebpf-macros",
  "kunai-common",
  "kunai-macros",
- "paste",
 ]
 
 [[package]]

@@ -631,7 +631,6 @@ impl Processes {
                 is_v6: dst.ip.is_ipv6(),
             },
             community_id: flow.community_id_v1(0).base64(),
-            connected: bpf_data.connected,
         };
 
         UserEvent::new(data, info)
@@ -4826,7 +4825,6 @@ mod tests {
                 socket: Default::default(),
                 src: Default::default(),
                 dst: kunai_common::net::SockAddr::new_v4_from_be(u32::from(RESOLVED_IP), 443),
-                connected: true,
             },
         }))
     }
