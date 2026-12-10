@@ -48,6 +48,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The `--workers` option and the `workers` setting are removed: Kunai
   always runs one thread reading events and one processing them. A
   `workers` setting left in a configuration file is ignored.
+- `connect` events no longer have a `connected` field. A TCP event means a
+  connection was started (its handshake result is unknown), a UDP event
+  means the socket was associated with a peer (no packet is sent). Failed
+  attempts are no longer reported: TCP connects failing before the SYN
+  (no route, no free local port, denied by an LSM or cgroup BPF program)
+  and UDP connects returning an error.
+- `connect` events report the address the socket really connects to. Where
+  cgroup BPF programs rewrite it (e.g. Cilium socket load balancing), it is
+  the backend instead of the service address used by the application; a
+  connect to `0.0.0.0` or `::` shows a loopback address.
+- `connect` events cover TCP and UDP (also ping and raw sockets) only:
+  SCTP connects are no longer reported.
+- `connect` events also come from kernel threads (NFS, CIFS, iSCSI, Ceph,
+  extra MPTCP subflows), and a socket restored by CRIU (`TCP_REPAIR`)
+  shows up as a TCP connect.
 
 ### Added
 
@@ -128,6 +143,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   namespace (e.g. `unshare -Urm`) could exit before its executable was
   hashed and scanned. A process that exits before its event is read is
   still missed: its file metadata carries an `unknown namespace` error.
+- `connect` events are read from the socket in kernel memory, once the
+  kernel has picked the source address and port. Kunai no longer goes
+  blind to connects after many blocking connects to unreachable hosts, a
+  thread rewriting the address buffer during a blocking connect can no
+  longer change the reported destination, and connects made through
+  io_uring or TCP Fast Open (`sendto` with `MSG_FASTOPEN`) are reported.
 
 ### Fixed
 
