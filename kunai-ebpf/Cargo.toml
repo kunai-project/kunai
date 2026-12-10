@@ -16,7 +16,6 @@ aya-ebpf = { workspace = true }
 aya-ebpf-macros = { workspace = true }
 kunai-common = { workspace = true }
 kunai-macros = { workspace = true }
-paste = { workspace = true }
 
 [features]
 # enable debug probes

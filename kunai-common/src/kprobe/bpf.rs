@@ -25,7 +25,7 @@ static mut FN_DEPTH: LruHashMap<u128, u8> = LruHashMap::with_max_entries(0x1ffff
 #[derive(Clone, Copy, StrEnum)]
 #[allow(non_camel_case_types)]
 pub enum ProbeFn {
-    net_sys_connect,
+    net_inet_dgram_connect,
     fs_security_sb_mount,
     sk_sk_attach_prog,
     sk_reuseport_attach_prog,

@@ -90,30 +90,6 @@ macro_rules! core_read_kernel {
 
 use core_read_kernel;
 
-/// core_read_user macro can be used to access structure fields
-macro_rules! core_read_user {
-    ($struc:expr, $field:ident) => {
-        paste::item!{
-        $struc
-            .[<$field _user>]()
-            .ok_or(kunai_common::errors::ProbeError::CoReFieldRead)
-        }
-    };
-
-    ($struc:expr, $first:ident, $($rest: ident),*) => {
-        paste::item!{
-        $struc
-            .[<$first _user>]()
-            $(
-            .and_then(|r| r.[<$rest _user>]())
-            )*
-            .ok_or(kunai_common::errors::ProbeError::CoReFieldRead)
-        }
-    };
-}
-
-use core_read_user;
-
 /// convenient macro to get Kunai config
 macro_rules! get_cfg {
     () => {
