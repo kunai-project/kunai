@@ -180,5 +180,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `/etc/passwd` and `/etc/group` load independently: a missing `passwd` no
   longer hides group names, and a missing file in a container no longer
   falls back to the host's tables.
+- IPv6 sockets talking to IPv4 hosts report plain IPv4 addresses instead
+  of `::ffff:a.b.c.d` in `connect`, `send_data` and `dns_query` events, so
+  `hostname`, `public`, `is_v6` and `community_id` are correct for them.
+  `socket.domain` still reports `AF_INET6`.
 
 [Unreleased]: https://github.com/kunai-project/kunai/compare/v0.6.2...HEAD
