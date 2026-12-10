@@ -104,6 +104,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - On kernels built without `CONFIG_SECURITY_PATH`, Kunai starts with a
   warning and without `file_rename` and `file_unlink` events, instead of
   failing to attach their probes.
+- Kernel symbols and BTF are freed once eBPF programs are attached instead
+  of being kept for the whole run: idle resident memory drops from about
+  78 to 32 MB (static musl build).
 
 ### Security
 
