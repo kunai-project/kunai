@@ -2488,7 +2488,7 @@ impl EventConsumer<'_> {
                 self.sink.serialize_print(&evt);
             }
 
-            EbpfEvent::SysCoreResume(_) => { /*  just ignore it */ }
+            EbpfEvent::ThawProcesses(_) => { /*  just ignore it */ }
 
             EbpfEvent::UserNsMap(e) => {
                 self.sink.caches.cache_user_ns(&e.data.user_ns);
@@ -2757,8 +2757,8 @@ impl EventProducer {
                 return true;
             }
 
-            EbpfEvent::SysCoreResume(_) => {
-                debug!("received syscore_resume event");
+            EbpfEvent::ThawProcesses(_) => {
+                debug!("received thaw_processes event");
                 self.reload = true;
                 // we don't need to process such event further
                 return true;
@@ -3548,7 +3548,7 @@ impl TryFrom<serde_json::Value> for ReplayEvent {
             | Type::CacheHash
             | Type::Log
             | Type::EndConfigurable
-            | Type::SyscoreResume
+            | Type::ThawProcesses
             | Type::UserNsMap
             | Type::TcpChunk
             | Type::Max => Err(anyhow!("event type={t} not handled")),

@@ -31,8 +31,8 @@ mod prctl;
 pub use prctl::*;
 pub mod log;
 pub use log::{LogData, LogEvent};
-mod syscore_resume;
-pub use syscore_resume::*;
+mod thaw_processes;
+pub use thaw_processes::*;
 mod user_ns_map;
 pub use user_ns_map::*;
 mod kill;
@@ -101,7 +101,7 @@ const fn max_bpf_event_size() -> usize {
             Type::Start => StatusEvent::size_of(),
             Type::Loss => LossEvent::size_of(),
             Type::Error => ErrorEvent::size_of(),
-            Type::SyscoreResume => SysCoreResumeEvent::size_of(),
+            Type::ThawProcesses => ThawProcessesEvent::size_of(),
             Type::UserNsMap => UserNsMapEvent::size_of(),
             Type::TcpChunk => TcpChunkEvent::size_of(),
             // these are event types only used in user land

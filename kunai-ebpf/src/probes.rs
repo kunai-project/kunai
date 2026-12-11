@@ -34,7 +34,7 @@ mod mprotect;
 mod prctl;
 mod ptrace;
 mod send_data;
-mod syscore_resume;
+mod thaw_processes;
 mod user_ns;
 
 /// macro to track ignored results

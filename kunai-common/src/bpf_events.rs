@@ -168,8 +168,8 @@ pub enum Type {
     CacheHash,
     #[str("log")]
     Log,
-    #[str("syscore_resume")]
-    SyscoreResume,
+    #[str("thaw_processes")]
+    ThawProcesses,
     #[str("user_ns_map")]
     UserNsMap,
     #[str("tcp_chunk")]

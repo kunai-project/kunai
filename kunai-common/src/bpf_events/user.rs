@@ -11,8 +11,8 @@ use super::{
     BpfProgLoadEvent, BpfSocketFilterEvent, CloneEvent, CommitCredsEvent, ConnectEvent,
     DnsQueryEvent, ErrorEvent, Event, EventInfo, ExecveEvent, ExitEvent, FileEvent,
     FileRenameEvent, InitModuleEvent, IoUringSqeEvent, KillEvent, LogEvent, LossEvent,
-    MmapExecEvent, MprotectEvent, PrctlEvent, PtraceEvent, SendEntropyEvent, SysCoreResumeEvent,
-    TcpChunkEvent, Type, UnlinkEvent, UserNsMapEvent,
+    MmapExecEvent, MprotectEvent, PrctlEvent, PtraceEvent, SendEntropyEvent, TcpChunkEvent,
+    ThawProcessesEvent, Type, UnlinkEvent, UserNsMapEvent,
 };
 
 unsafe impl Pod for Type {}
@@ -79,7 +79,7 @@ pub enum EbpfEvent {
     Start(Box<Event<()>>),
     Hash(Box<HashEvent>),
     Log(Box<LogEvent>),
-    SysCoreResume(Box<SysCoreResumeEvent>),
+    ThawProcesses(Box<ThawProcessesEvent>),
     UserNsMap(Box<UserNsMapEvent>),
     TcpChunk(Box<TcpChunkEvent>),
 }
@@ -197,7 +197,7 @@ impl EbpfEvent {
             Type::Log => Ok(Self::Log(Box::new(decode!(LogEvent)))),
             Type::Loss => Ok(Self::Loss(Box::new(decode!(LossEvent)))),
             Type::Error => Ok(Self::Error(Box::new(decode!(ErrorEvent)))),
-            Type::SyscoreResume => Ok(Self::SysCoreResume(Box::new(decode!(SysCoreResumeEvent)))),
+            Type::ThawProcesses => Ok(Self::ThawProcesses(Box::new(decode!(ThawProcessesEvent)))),
             Type::UserNsMap => Ok(Self::UserNsMap(Box::new(decode!(UserNsMapEvent)))),
             Type::TcpChunk => Ok(Self::TcpChunk(Box::new(decode!(TcpChunkEvent)))),
             Type::CredsTampered
@@ -241,7 +241,7 @@ impl EbpfEvent {
             Self::Start(e) => &e.info,
             Self::Hash(e) => &e.info,
             Self::Log(e) => &e.info,
-            Self::SysCoreResume(e) => &e.info,
+            Self::ThawProcesses(e) => &e.info,
             Self::UserNsMap(e) => &e.info,
             Self::TcpChunk(e) => &e.info,
         }
@@ -274,7 +274,7 @@ impl EbpfEvent {
             Self::Start(e) => &mut e.info,
             Self::Hash(e) => &mut e.info,
             Self::Log(e) => &mut e.info,
-            Self::SysCoreResume(e) => &mut e.info,
+            Self::ThawProcesses(e) => &mut e.info,
             Self::UserNsMap(e) => &mut e.info,
             Self::TcpChunk(e) => &mut e.info,
         }
