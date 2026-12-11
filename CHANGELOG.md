@@ -164,7 +164,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Events read on different CPUs are no longer delivered out of order.
 - An event matching both a detection and a filter is printed once instead
   of twice, and `scan-files` requested by both runs once.
-- Hibernation and resume problems caused by the `syscore_resume` probe.
+- Kunai reloads its probes after every suspend, `s2idle` included, and
+  after hibernation. The previous `syscore_resume` trigger never fired on
+  `s2idle` and caused hibernation and resume problems.
 - Corrupted data read from `bio_vec`-backed I/O.
 - Mount namespaces are released when their last process exits. They were
   kept alive with their tmpfs mounts, which could lead to OOM kills on
