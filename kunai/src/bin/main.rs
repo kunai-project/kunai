@@ -78,7 +78,7 @@ use std::{process, thread, vec};
 use aya::maps::perf::{PerfEventArray, PerfEventArrayBuffer};
 use aya::{Ebpf, maps::HashMap as AyaHashMap, util::online_cpus};
 use kunai::util::eventfd::EventFd;
-use kunai::util::{ktime_get_ns, poll, signals};
+use kunai::util::{ktime_get_ns, memory, poll, signals};
 use kunai_common::version::KernelVersion;
 use libc::c_int;
 
@@ -3759,9 +3759,6 @@ impl Command {
         setrlimit(RLIMIT_MEMLOCK, rlimit)
             .map_err(|e| anyhow!("failed to set RLIMIT_MEMLOCK: {e}"))?;
 
-        let kernel_syms = KernelSymbols::from_sys()
-            .map_err(|e| anyhow!("failed to build kernel symbols: {e}"))?;
-
         // checks on harden mode
         if conf.harden {
             if current_kernel < kernel!(5, 7, 0) {
@@ -3786,14 +3783,7 @@ impl Command {
             .spawn(move || Self::consume(cons, receiver))?;
 
         info!("Waiting for Ctrl-C...");
-        let res = Self::produce(
-            &conf,
-            current_kernel,
-            &kernel_syms,
-            vll,
-            &sender,
-            &mnt_namespaces,
-        );
+        let res = Self::produce(&conf, current_kernel, vll, &sender, &mnt_namespaces);
 
         // the consumer stops once it has handled every event sent
         drop(sender);
@@ -3848,14 +3838,15 @@ impl Command {
     fn produce(
         conf: &Config,
         current_kernel: KernelVersion,
-        kernel_syms: &KernelSymbols,
         vll: VerifierLogLevel,
         sender: &SyncSender<EbpfEvent>,
         mnt_namespaces: &cache::SharedMntNsCache,
     ) -> anyhow::Result<()> {
         loop {
             info!("Starting event producer");
-            let mut bpf = kunai::prepare_bpf(current_kernel, kernel_syms, conf, vll)?;
+            let kernel_syms = KernelSymbols::from_sys()
+                .map_err(|e| anyhow!("failed to build kernel symbols: {e}"))?;
+            let mut bpf = kunai::prepare_bpf(current_kernel, &kernel_syms, conf, vll)?;
             let mut prod = EventProducer::with_params(
                 &mut bpf,
                 conf.clone(),
@@ -3882,8 +3873,14 @@ impl Command {
                 .name("kunai-reader".into())
                 .spawn(move || prod.run(reader_stop))?;
 
-            if let Err(e) = kunai::load_and_attach_bpf(conf, kernel_syms, current_kernel, &mut bpf)
-            {
+            let attach_result =
+                kunai::load_and_attach_bpf(conf, &kernel_syms, current_kernel, &mut bpf);
+            // kernel symbols and the BTF parsed during attach are most of our
+            // heap and only needed to load programs: don't keep them for the run
+            drop(kernel_syms);
+            memory::release_free_memory();
+
+            if let Err(e) = attach_result {
                 // the reader must end before we return, as the consumer only
                 // stops once the reader dropped its sender: panicking beats
                 // returning and hanging on the consumer join

@@ -1,6 +1,6 @@
-use core::mem::{size_of, MaybeUninit};
+use core::mem::{MaybeUninit, size_of};
 use ip_network::IpNetwork;
-use libc::{clock_gettime, rlimit, timespec, CLOCK_MONOTONIC};
+use libc::{CLOCK_MONOTONIC, clock_gettime, rlimit, timespec};
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
@@ -19,6 +19,7 @@ pub mod account;
 pub mod bpf;
 pub mod elf;
 pub mod eventfd;
+pub mod memory;
 pub mod namespace;
 pub mod poll;
 pub mod serde;
