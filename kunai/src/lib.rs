@@ -91,17 +91,17 @@ fn configure_probes(
         .expect_mut("io_uring_enter_io_poll_issue")
         .min_kernel(kernel!(6, 15));
 
-    // syscore_resume may be missing if kernel is compiled without CONFIG_PM_SLEEP
+    // thaw_processes may be missing if kernel is compiled without CONFIG_FREEZER
     // see: https://github.com/kunai-project/kunai/issues/105
-    if !symbols.contains_text_symbol("syscore_resume") {
-        programs.expect_mut("exit_syscore_resume").disable();
+    if !symbols.contains_text_symbol("thaw_processes") {
+        programs.expect_mut("exit_thaw_processes").disable();
         // A missing symbol may also mean the function was renamed, which would
-        // silently disable the probe. It exists up to v7.2, so only warn on
+        // silently disable the probe. It exists up to v7.3, so only warn on
         // newer kernels.
-        if target > kernel!(7, 2) {
+        if target > kernel!(7, 3) {
             warn!(
-                "syscore_resume probe has been disabled: make sure your kernel has been built \
-                 without CONFIG_PM_SLEEP"
+                "thaw_processes probe has been disabled: make sure your kernel has been built \
+                 without CONFIG_FREEZER"
             )
         }
     }
@@ -249,19 +249,19 @@ pub fn load_and_attach_bpf<'a>(
         p.load(&btf)?;
 
         // this handles the very specific case where /proc/kallsyms
-        // is not available to check if syscore_resume is present
+        // is not available to check if thaw_processes is present
         // In such case attach will fail with a SyscallError and
         // a warning must be shown
         let r = p.attach();
-        if p.has_attach_point("syscore_resume")
+        if p.has_attach_point("thaw_processes")
             && matches!(
                 r,
                 Err(crate::compat::Error::Program(ProgramError::SyscallError(_)))
             )
         {
             warn!(
-                "syscore_resume probe has failed to load, make sure your kernel is compiled \
-                 without CONFIG_PM_SLEEP"
+                "thaw_processes probe has failed to load, make sure your kernel is compiled \
+                 without CONFIG_FREEZER"
             )
         }
 
