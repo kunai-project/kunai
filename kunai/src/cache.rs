@@ -682,10 +682,10 @@ impl Caches {
         let (users_path, groups_path) = (Users::sys_path(), Groups::sys_path());
         // the reopen in ns_table relies on in_mnt_ns restoring our namespace
         let (passwd, group) = self.in_mnt_ns(ns, || {
-            Ok((
+            (
                 open_keyed(ns, &users_path.into()),
                 open_keyed(ns, &groups_path.into()),
-            ))
+            )
         })?;
 
         let users = passwd
@@ -806,14 +806,10 @@ impl Caches {
     /// Opens `path` in mount namespace `ns`. Only resolving the path needs the
     /// namespace: the returned descriptor is read from the current one.
     fn open_in_ns(&mut self, ns: Mnt, path: &Path) -> Result<(OpenedFile, Key), Error> {
-        self.in_mnt_ns(ns, || open_keyed(ns, path).map_err(namespace::Error::other))
+        self.in_mnt_ns(ns, || open_keyed(ns, path))?
     }
 
-    fn in_mnt_ns<T>(
-        &mut self,
-        ns: Mnt,
-        f: impl FnOnce() -> Result<T, namespace::Error>,
-    ) -> Result<T, Error> {
+    fn in_mnt_ns<T>(&mut self, ns: Mnt, f: impl FnOnce() -> T) -> Result<T, Error> {
         // the lock is released before entering, so the event reader never
         // waits for work done in the namespace
         let Some(mnt_ns) = self
@@ -1096,13 +1092,13 @@ mod tests {
             namespace::unshare(libc::CLONE_FS).unwrap();
             let mut caches = Caches::with_max_entries(4);
             caches.cache_mnt_ns(pid, foreign, None).unwrap();
-            let before = caches.in_mnt_ns(foreign, || Ok(()));
+            let before = caches.in_mnt_ns(foreign, || ());
 
             // like yara-x's heartbeat, started from the scanning thread on
             // the first scan with a timeout: it shares our fs_struct
             let (stop, wait) = std::sync::mpsc::channel::<()>();
             let sharer = thread::spawn(move || wait.recv());
-            let after = caches.in_mnt_ns(foreign, || Ok(()));
+            let after = caches.in_mnt_ns(foreign, || ());
             drop(stop);
             let _ = sharer.join();
 
@@ -1129,7 +1125,7 @@ mod tests {
             .unwrap();
 
         // the event reader must not wait for scans running in a namespace
-        let is_unlocked = caches.in_mnt_ns(ns, || Ok(shared.try_lock().is_ok()));
+        let is_unlocked = caches.in_mnt_ns(ns, || shared.try_lock().is_ok());
 
         assert!(is_unlocked.unwrap());
     }
