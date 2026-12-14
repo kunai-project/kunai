@@ -1700,6 +1700,51 @@ mod file_tests {
         assert!(err.to_string().contains("ctime changed"), "{err}");
     }
 
+    // `path` as an event reports it, with its current kernel metadata
+    fn bpf_path(path: &std::path::Path) -> Path {
+        Path::Bpf {
+            path: path.to_path_buf(),
+            ebpf_meta: Some(ebpf_meta(&fs::metadata(path).unwrap())),
+        }
+    }
+
+    fn assert_swap_detected(caches: &mut Caches, ns: Mnt, path: &Path) {
+        let db = magic_db::load().unwrap();
+        let err = caches
+            .get_scan_in_ns(ns, path, Some(&mut scanner()), &db)
+            .err()
+            .expect("a swapped file must not be scanned");
+        // callers match the variant to tell a swap apart from other scan errors
+        assert!(matches!(err, Error::FileModSinceKernelEvent(_)), "{err:?}");
+    }
+
+    #[test]
+    fn bpf_scan_rejects_file_renamed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut caches, ns) = caches();
+        let (path, other) = (dir.path().join("exe"), dir.path().join("other"));
+        fs::write(&path, b"evil").unwrap();
+        let event_path = bpf_path(&path);
+
+        fs::write(&other, b"safe").unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert_swap_detected(&mut caches, ns, &event_path);
+    }
+
+    #[test]
+    fn bpf_scan_rejects_symlink_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut caches, ns) = caches();
+        let (path, other) = (dir.path().join("exe"), dir.path().join("other"));
+        fs::write(&path, b"evil").unwrap();
+        let event_path = bpf_path(&path);
+
+        fs::write(&other, b"safe").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        assert_swap_detected(&mut caches, ns, &event_path);
+    }
+
     #[test]
     fn oversized_yara_scans_only_the_bounded_prefix() {
         let mut file = tempfile::NamedTempFile::new().unwrap();

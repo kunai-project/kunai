@@ -5063,4 +5063,191 @@ mod tests {
             .count();
         assert_eq!(scans, 1);
     }
+
+    // scans files of events whose `field` is `path`, and prints every event of task 100
+    fn consumer_scanning(field: &str, path: &Path) -> (EventConsumer<'static>, TaskInfo) {
+        let scan_rule = format!(
+            "name: test.scan\nactions: [scan-files]\nmatches:\n  $file: {field} == \
+             '{}'\ncondition: $file\n",
+            path.display()
+        );
+        let mut consumer =
+            consumer_with_rules(&[scan_rule, task_rule("name: test.filter\ntype: filter", 100)]);
+        consumer.sink.config.scanner.show_positive_file_scan = false;
+        consumer.sink.scan_events_enabled = true;
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source("rule evil { strings: $s = \"evil\" condition: $s }")
+            .unwrap();
+        consumer.sink.file_scanner = Some(Scanner::with_rules(compiler.build()));
+
+        let ns = Mnt::from_pid::<Mnt>(process::id()).unwrap();
+        consumer
+            .sink
+            .caches
+            .cache_mnt_ns(process::id() as i32, ns, None)
+            .unwrap();
+        let mut task = task_info(100, creds(1000));
+        task.namespaces.mnt = BpfOption::Some(ns.inum);
+        (consumer, task)
+    }
+
+    // `path` with its current metadata, as eBPF reports it
+    fn kernel_path(path: &Path) -> kunai_common::path::Path {
+        use kunai_common::time::Time;
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = fs::metadata(path).unwrap();
+        let mut p = kunai_common::path::Path::try_from(path.to_path_buf()).unwrap();
+        p.metadata = BpfOption::Some(kunai_common::path::Metadata {
+            ino: meta.ino(),
+            size: meta.size() as i64,
+            atime: Time::new(meta.atime(), meta.atime_nsec()),
+            mtime: Time::new(meta.mtime(), meta.mtime_nsec()),
+            ctime: Time::new(meta.ctime(), meta.ctime_nsec()),
+            ..Default::default()
+        });
+        p
+    }
+
+    fn execve_event_of_file(task: TaskInfo, exe: &Path) -> EbpfEvent {
+        let mut event = execve_event(task, b"");
+        let EbpfEvent::Execve(e) = &mut event else {
+            unreachable!("execve_event builds an execve");
+        };
+        e.data.executable = kernel_path(exe);
+        e.data.interpreter = e.data.executable;
+        event
+    }
+
+    fn read_event_of_file(task: TaskInfo, path: &Path) -> EbpfEvent {
+        EbpfEvent::File(Box::new(bpf_events::Event {
+            info: bpf_events::EventInfo {
+                etype: Type::Read,
+                process: task,
+                ..Default::default()
+            },
+            data: bpf_events::FileData {
+                path: kernel_path(path),
+            },
+        }))
+    }
+
+    fn mmap_exec_event_of_file(task: TaskInfo, path: &Path) -> EbpfEvent {
+        EbpfEvent::MmapExec(Box::new(bpf_events::Event {
+            info: bpf_events::EventInfo {
+                etype: Type::MmapExec,
+                process: task,
+                ..Default::default()
+            },
+            data: bpf_events::MmapExecData {
+                filename: kernel_path(path),
+            },
+        }))
+    }
+
+    // what an attacker does between the kernel event and the scan
+    fn swap_for_benign(path: &Path) {
+        let benign = path.with_extension("benign");
+        fs::write(&benign, b"benign").unwrap();
+        fs::rename(&benign, path).unwrap();
+    }
+
+    fn file_scans(consumer: &EventConsumer) -> Vec<serde_json::Value> {
+        output_lines(consumer)
+            .into_iter()
+            .filter(|line| line["info"]["event"]["name"] == "file_scan")
+            .collect()
+    }
+
+    fn assert_scanned_evil(scan: &serde_json::Value) {
+        assert_eq!(scan["data"]["positives"], 1);
+        assert_eq!(scan["data"]["scan_error"], serde_json::Value::Null);
+    }
+
+    fn assert_swap_detected(scan: &serde_json::Value) {
+        assert_eq!(scan["data"]["positives"], 0);
+        let error = scan["data"]["scan_error"].as_str().unwrap();
+        assert!(error.contains("changed since kernel event"), "{error}");
+    }
+
+    #[test]
+    fn execve_scan_files_scans_the_executed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+
+        consumer.handle_event(execve_event_of_file(task, &exe));
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_scanned_evil(&scans[0]);
+    }
+
+    #[test]
+    fn execve_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        let event = execve_event_of_file(task, &exe);
+
+        swap_for_benign(&exe);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_swap_detected(&scans[0]);
+    }
+
+    #[test]
+    fn tracked_exe_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        consumer.handle_event(execve_event_of_file(task, &exe));
+
+        // the exe of a later event comes from the process table
+        swap_for_benign(&exe);
+        consumer.handle_event(prctl_event(task));
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 2);
+        assert_scanned_evil(&scans[0]);
+        assert_swap_detected(&scans[1]);
+    }
+
+    #[test]
+    fn mmap_exec_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.so");
+        fs::write(&lib, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.mapped.path", &lib);
+        let event = mmap_exec_event_of_file(task, &lib);
+
+        swap_for_benign(&lib);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_swap_detected(&scans[0]);
+    }
+
+    #[test]
+    fn file_event_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.path", &path);
+        let event = read_event_of_file(task, &path);
+
+        swap_for_benign(&path);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_swap_detected(&scans[0]);
+    }
 }
