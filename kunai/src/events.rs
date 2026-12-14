@@ -14,6 +14,7 @@ use kunai_common::{
     bpf_events::{self, TaskInfo, Type},
     consts::caps_to_str_vec,
     creds, net,
+    path::Metadata,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Visitor};
 use uuid::Uuid;
@@ -32,20 +33,38 @@ pub mod agent;
 mod start;
 pub use start::*;
 
-#[derive(Debug, Default, Serialize, Deserialize, FieldGetter)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, FieldGetter)]
 pub struct File<'src> {
     pub path: RawPath<'src>,
+    #[serde(skip)]
+    #[getter(skip)]
+    pub ebpf_meta: Option<&'src Metadata>,
+}
+
+impl File<'_> {
+    pub fn scannable(&self) -> ScanFile<'_> {
+        ScanFile {
+            path: self.path.as_ref(),
+            ebpf_meta: self.ebpf_meta,
+        }
+    }
 }
 
 impl From<PathBuf> for File<'static> {
     fn from(value: PathBuf) -> Self {
-        Self { path: value.into() }
+        Self {
+            path: value.into(),
+            ebpf_meta: None,
+        }
     }
 }
 
 impl<'src> From<&'src Path> for File<'src> {
     fn from(value: &'src Path) -> Self {
-        Self { path: value.into() }
+        Self {
+            path: value.into(),
+            ebpf_meta: None,
+        }
     }
 }
 
@@ -251,7 +270,16 @@ pub trait IocGetter {
 /// Trait to represent the fact that an event may be
 /// scanned by a file scanner.
 pub trait Scannable {
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>>;
+    fn scannable_files(&self) -> Vec<ScanFile<'_>>;
+}
+
+/// A file a `scan-files` action reads.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanFile<'a> {
+    pub path: &'a Path,
+    /// what eBPF saw of the file at event time, checked before reading so that a
+    /// swapped file is not scanned; without it, whatever `path` points to is read
+    pub ebpf_meta: Option<&'a Metadata>,
 }
 
 macro_rules! impl_std_iocs {
@@ -423,7 +451,7 @@ impl<T> Scannable for UserEvent<'_, T>
 where
     T: Scannable,
 {
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
         self.data.scannable_files()
     }
 }
@@ -572,16 +600,28 @@ pub struct ExecveData<'src> {
     pub parent_exe: Cow<'src, str>,
     pub command_line: Cow<'src, str>,
     pub exe: Arc<Hashes>,
+    #[serde(skip)]
+    #[getter(skip)]
+    pub exe_ebpf_meta: Option<&'src Metadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpreter: Option<Arc<Hashes>>,
+    #[serde(skip)]
+    #[getter(skip)]
+    pub interpreter_ebpf_meta: Option<&'src Metadata>,
 }
 
 impl Scannable for ExecveData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        let mut v = vec![Cow::Borrowed(self.exe.path.as_ref())];
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        let mut v = vec![ScanFile {
+            path: self.exe.path.as_ref(),
+            ebpf_meta: self.exe_ebpf_meta,
+        }];
         if let Some(interp) = self.interpreter.as_ref() {
-            v.push(Cow::Borrowed(interp.path.as_ref()));
+            v.push(ScanFile {
+                path: interp.path.as_ref(),
+                ebpf_meta: self.interpreter_ebpf_meta,
+            });
         }
         v
     }
@@ -613,8 +653,8 @@ def_user_data!(
 
 impl Scannable for CloneData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -639,8 +679,8 @@ impl_std_iocs!(PrctlData<'_>);
 
 impl Scannable for PrctlData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -660,8 +700,8 @@ def_user_data!(
 
 impl Scannable for KillData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -677,8 +717,8 @@ def_user_data!(
 
 impl Scannable for PtraceData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -820,8 +860,8 @@ def_user_data!(
 
 impl Scannable for CommitCredsData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -836,8 +876,8 @@ def_user_data!(
 
 impl Scannable for CredsTamperedData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -846,15 +886,21 @@ impl_std_iocs!(CredsTamperedData<'_>);
 def_user_data!(
     pub struct MmapExecData<'src> {
         pub mapped: Arc<Hashes>,
+        #[serde(skip)]
+        #[getter(skip)]
+        pub mapped_ebpf_meta: Option<&'src Metadata>,
     }
 );
 
 impl Scannable for MmapExecData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
         vec![
-            Cow::Borrowed(self.exe.path.as_ref()),
-            Cow::Borrowed(self.mapped.path.as_ref()),
+            self.exe.scannable(),
+            ScanFile {
+                path: self.mapped.path.as_ref(),
+                ebpf_meta: self.mapped_ebpf_meta,
+            },
         ]
     }
 }
@@ -878,8 +924,8 @@ def_user_data!(
 
 impl Scannable for MprotectData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -954,8 +1000,8 @@ def_user_data!(
 
 impl Scannable for ConnectData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -986,8 +1032,8 @@ impl DnsQueryData<'_> {
 
 impl Scannable for DnsQueryData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1023,8 +1069,8 @@ def_user_data!(
 
 impl Scannable for SendDataData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1055,14 +1101,17 @@ impl IocGetter for InitModuleData<'_> {
 
 impl Scannable for InitModuleData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
 def_user_data!(
     pub struct FileData<'src> {
         pub path: RawPath<'src>,
+        #[serde(skip)]
+        #[getter(skip)]
+        pub path_ebpf_meta: Option<&'src Metadata>,
     }
 );
 
@@ -1074,10 +1123,13 @@ impl IocGetter for FileData<'_> {
 
 impl Scannable for FileData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
         vec![
-            Cow::Borrowed(self.exe.path.as_ref()),
-            Cow::Borrowed(self.path.as_ref()),
+            self.exe.scannable(),
+            ScanFile {
+                path: self.path.as_ref(),
+                ebpf_meta: self.path_ebpf_meta,
+            },
         ]
     }
 }
@@ -1097,8 +1149,8 @@ impl IocGetter for UnlinkData<'_> {
 
 impl Scannable for UnlinkData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1121,10 +1173,14 @@ impl IocGetter for FileRenameData<'_> {
 
 impl Scannable for FileRenameData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
         vec![
-            Cow::Borrowed(self.exe.path.as_ref()),
-            Cow::Borrowed(self.new.as_ref()),
+            self.exe.scannable(),
+            // the probe resolves `new` from its directory, so it has no metadata of the file
+            ScanFile {
+                path: self.new.as_ref(),
+                ebpf_meta: None,
+            },
         ]
     }
 }
@@ -1172,8 +1228,8 @@ impl IocGetter for BpfProgLoadData<'_> {
 
 impl Scannable for BpfProgLoadData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1215,8 +1271,8 @@ def_user_data!(
 
 impl Scannable for BpfSocketFilterData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1240,8 +1296,8 @@ def_user_data!(
 
 impl Scannable for ExitData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1261,8 +1317,8 @@ def_user_data!(
 
 impl Scannable for IoUringSqeData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1277,8 +1333,8 @@ def_user_data!(
 
 impl Scannable for ErrorData<'_> {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
-        vec![Cow::Borrowed(self.exe.path.as_ref())]
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
+        vec![self.exe.scannable()]
     }
 }
 
@@ -1308,7 +1364,7 @@ impl FileScanData {
 
 impl Scannable for FileScanData {
     #[inline]
-    fn scannable_files(&self) -> Vec<Cow<'_, Path>> {
+    fn scannable_files(&self) -> Vec<ScanFile<'_>> {
         vec![]
     }
 }
@@ -1345,8 +1401,7 @@ mod tests {
 
     use super::*;
 
-    const HOST_PASSWD: &str =
-        "root:x:0:0::/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh";
+    const HOST_PASSWD: &str = "root:x:0:0::/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh";
     const HOST_GROUP: &str = "root:x:0:\nuser:x:1000:";
 
     fn users(s: &str) -> Option<Arc<Users>> {

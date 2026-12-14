@@ -232,12 +232,12 @@ where
     /// `f` is returned.
     pub fn do_in_namespace<F, T>(&self, f: F) -> Result<T, Error>
     where
-        F: FnOnce() -> Result<T, Error>,
+        F: FnOnce() -> T,
     {
         self.enter()?;
         let res = f();
         self.exit()?;
-        res
+        Ok(res)
     }
 
     #[inline]

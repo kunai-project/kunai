@@ -17,8 +17,9 @@ use kunai::events::{
     BpfProgLoadData, BpfProgTypeInfo, BpfSocketFilterData, CloneData, CommitCredsData, ConnectData,
     Creds, CredsTamperedData, DnsQueryData, ErrorData, EventInfo, ExecveData, ExitData, FileData,
     FileRenameData, FileScanData, FilterInfo, InitModuleData, KillData, KunaiEvent, LossData,
-    MmapExecData, MprotectData, NetworkInfo, PrctlData, PtraceData, ScanResult, SendDataData,
-    SockAddr, SocketInfo, TargetTask, TaskSection, UnlinkData, UserEvent, agent::AgentEventInfo,
+    MmapExecData, MprotectData, NetworkInfo, PrctlData, PtraceData, ScanFile, ScanResult,
+    SendDataData, SockAddr, SocketInfo, TargetTask, TaskSection, UnlinkData, UserEvent,
+    agent::AgentEventInfo,
 };
 use kunai::events::{IoUringOp, IoUringSqeData, StartData};
 use kunai::info::{AdditionalInfo, ProcKey, StdEventInfo, TaskAdditionalInfo, TaskKey};
@@ -146,10 +147,14 @@ impl<'a> From<&'a bpf_events::CloneData> for ProcSeed<'a> {
 }
 
 impl Processes {
-    fn get_exe(&self, key: ProcKey) -> &Path {
-        self.get(&key)
-            .map(|t| t.image.as_path())
-            .unwrap_or_else(|| Path::new("?"))
+    fn get_exe(&self, key: ProcKey) -> kunai::events::File<'_> {
+        match self.get(&key) {
+            Some(p) => kunai::events::File {
+                path: p.image.as_path().into(),
+                ebpf_meta: p.image_ebpf_meta.as_ref(),
+            },
+            None => Path::new("?").into(),
+        }
     }
 
     fn get_command_line(&self, key: ProcKey) -> Cow<'_, str> {
@@ -158,7 +163,10 @@ impl Processes {
             .unwrap_or(Cow::Borrowed("?"))
     }
 
-    fn get_exe_and_command_line(&self, i: &StdEventInfo) -> (&Path, Cow<'_, str>) {
+    fn get_exe_and_command_line(
+        &self,
+        i: &StdEventInfo,
+    ) -> (kunai::events::File<'_>, Cow<'_, str>) {
         let ck = i.process_key();
         (self.get_exe(ck), self.get_command_line(ck))
     }
@@ -189,16 +197,19 @@ impl Processes {
         &'src self,
         sink: &mut EventSink,
         info: &'src StdEventInfo,
-        bpf_data: &bpf_events::ExecveData,
+        bpf_data: &'src bpf_events::ExecveData,
     ) -> UserEvent<'src, ExecveData<'src>> {
         let opt_mnt_ns = EventConsumer::task_mnt_ns(&info.bpf);
 
         let exe = sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.executable));
 
-        let interpreter = if bpf_data.executable != bpf_data.interpreter {
-            Some(sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.interpreter)))
+        let (interpreter, interpreter_ebpf_meta) = if bpf_data.executable != bpf_data.interpreter {
+            (
+                Some(sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.interpreter))),
+                bpf_data.interpreter.metadata.as_ref().into_opt(),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let data = ExecveData {
@@ -207,7 +218,9 @@ impl Processes {
             parent_exe: self.get_parent_image(info),
             command_line: self.get_command_line(info.process_key()),
             exe,
+            exe_ebpf_meta: bpf_data.executable.metadata.as_ref().into_opt(),
             interpreter,
+            interpreter_ebpf_meta,
         };
 
         UserEvent::new(data, info)
@@ -216,11 +229,14 @@ impl Processes {
     fn clone_event<'src>(
         &'src self,
         info: &'src StdEventInfo,
-        bpf_data: bpf_events::CloneData,
+        bpf_data: &'src bpf_events::CloneData,
     ) -> UserEvent<'src, CloneData<'src>> {
         let data = CloneData {
             ancestors: self.get_task_ancestors(info),
-            exe: bpf_data.executable.to_path_buf().into(),
+            exe: kunai::events::File {
+                path: bpf_data.executable.to_path_buf().into(),
+                ebpf_meta: bpf_data.executable.metadata.as_ref().into_opt(),
+            },
             command_line: self.get_command_line(info.process_key()),
             flags: bpf_data.flags,
         };
@@ -240,7 +256,7 @@ impl Processes {
 
         let data = PrctlData {
             ancestors: self.get_task_ancestors(info),
-            exe: exe.into(),
+            exe,
             command_line,
             option,
             arg2: bpf_data.arg2,
@@ -262,7 +278,7 @@ impl Processes {
 
         let data = CommitCredsData {
             ancestors: self.get_task_ancestors(info),
-            exe: exe.into(),
+            exe,
             command_line,
             old: Creds::from_bpf_and_additions(bpf_data.old, &info.additional.task, false),
             new: Creds::from_bpf_and_additions(bpf_data.new, &info.additional.task, false),
@@ -285,7 +301,7 @@ impl Processes {
 
         let data = CredsTamperedData {
             ancestors: self.get_task_ancestors(info),
-            exe: exe.into(),
+            exe,
             command_line,
             actual: Creds::from_bpf_and_additions(actual.creds, &info.additional.task, false),
             expected: Creds::from_bpf_and_additions(baseline, &info.additional.task, false),
@@ -297,15 +313,25 @@ impl Processes {
     fn file_event<'src>(
         &'src self,
         info: &'src StdEventInfo,
-        bpf_data: bpf_events::FileData,
+        bpf_data: &'src bpf_events::FileData,
     ) -> UserEvent<'src, FileData<'src>> {
         let (exe, command_line) = self.get_exe_and_command_line(info);
+        // these probes read the metadata before the data is written, so it never matches later
+        let is_written_after_event = matches!(
+            info.bpf.etype,
+            Type::Write | Type::WriteConfig | Type::FileCreate
+        );
 
         let data = FileData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             path: bpf_data.path.to_path_buf().into(),
+            path_ebpf_meta: if is_written_after_event {
+                None
+            } else {
+                bpf_data.path.metadata.as_ref().into_opt()
+            },
         };
 
         UserEvent::new(data, info)
@@ -321,7 +347,7 @@ impl Processes {
         let data = UnlinkData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             path: bpf_data.path.to_path_buf().into(),
             success: bpf_data.success,
         };
@@ -339,7 +365,7 @@ impl Processes {
         let mut data = BpfProgLoadData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             id: bpf_data.id,
             prog_type: BpfProgTypeInfo {
                 id: bpf_data.prog_type,
@@ -381,7 +407,7 @@ impl Processes {
         let data = BpfSocketFilterData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             socket: SocketInfo::from(bpf_data.socket_info),
             filter: FilterInfo {
                 md5: md5_data(bpf_data.filter.as_slice()),
@@ -407,7 +433,7 @@ impl Processes {
         let data = MprotectData {
             ancestors: self.get_task_ancestors(info),
             command_line: cmd_line,
-            exe: exe.into(),
+            exe,
             addr: bpf_data.start,
             prot: bpf_data.prot,
         };
@@ -425,7 +451,7 @@ impl Processes {
         let data = InitModuleData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             syscall: Cow::Borrowed(bpf_data.args.syscall_name()),
             module_name: bpf_data.name.escaped(),
             args: bpf_data.uargs.escaped(),
@@ -445,7 +471,7 @@ impl Processes {
         let data = FileRenameData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             old: bpf_data.old_name.to_path_buf().into(),
             new: bpf_data.new_name.to_path_buf().into(),
         };
@@ -467,7 +493,7 @@ impl Processes {
         let data = IoUringSqeData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             op: IoUringOp {
                 code: bpf_data.opcode,
                 name: String::from(opcode.unwrap_or("?")),
@@ -498,7 +524,7 @@ impl Processes {
         let data = ErrorData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             code: bpf_data.error as u64,
             message: String::from(bpf_data.error.as_str()),
         };
@@ -534,12 +560,12 @@ impl Processes {
 
         let data = KillData {
             ancestors: self.get_task_ancestors(info),
-            exe: exe.into(),
+            exe,
             command_line,
             signal,
             target: TargetTask {
                 command_line: self.get_command_line(tk),
-                exe: self.get_exe(tk).into(),
+                exe: self.get_exe(tk),
                 task: TaskSection::from_task_info_with_addition(target, target_tai),
             },
         };
@@ -565,12 +591,12 @@ impl Processes {
 
         let data = PtraceData {
             ancestors: self.get_task_ancestors(info),
-            exe: exe.into(),
+            exe,
             command_line,
             mode: bpf_data.mode,
             target: TargetTask {
                 command_line: self.get_command_line(tk),
-                exe: self.get_exe(tk).into(),
+                exe: self.get_exe(tk),
                 task: TaskSection::from_task_info_with_addition(target, target_tai),
             },
         };
@@ -581,20 +607,21 @@ impl Processes {
     fn mmap_exec_event<'src>(
         &'src self,
         info: &'src StdEventInfo,
-        bpf_data: bpf_events::MmapExecData,
+        bpf_data: &'src bpf_events::MmapExecData,
         sink: &mut EventSink,
     ) -> UserEvent<'src, kunai::events::MmapExecData<'src>> {
-        let filename = bpf_data.filename;
+        let filename = &bpf_data.filename;
         let opt_mnt_ns = EventConsumer::task_mnt_ns(&info.bpf);
-        let mmapped_hashes = sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&filename));
+        let mmapped_hashes = sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(filename));
 
         let (exe, command_line) = self.get_exe_and_command_line(info);
 
         let data = kunai::events::MmapExecData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             mapped: mmapped_hashes,
+            mapped_ebpf_meta: filename.metadata.as_ref().into_opt(),
         };
 
         UserEvent::new(data, info)
@@ -620,7 +647,7 @@ impl Processes {
         let data = ConnectData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             socket: SocketInfo::from(bpf_data.socket),
             src,
             dst: NetworkInfo {
@@ -655,7 +682,7 @@ impl Processes {
 
         let data = SendDataData {
             ancestors: self.get_task_ancestors(info),
-            exe: exe.into(),
+            exe,
             command_line,
             socket: SocketInfo::from(bpf_data.socket),
             src: bpf_data.src.into(),
@@ -706,7 +733,7 @@ impl Processes {
             let mut data = DnsQueryData::new();
             data.ancestors = ancestors.clone();
             data.command_line = command_line.clone();
-            data.exe = exe.into();
+            data.exe = exe.clone();
             data.query = r.qname.clone();
             data.query_type = r.qtype;
             data.response = r.records;
@@ -737,7 +764,7 @@ impl Processes {
         let data = ExitData {
             ancestors: self.get_task_ancestors(info),
             command_line,
-            exe: exe.into(),
+            exe,
             error_code: bpf_data.error_code,
         };
 
@@ -1034,12 +1061,19 @@ impl EventSink<'_> {
         &mut self,
         event: &'a T,
         ns: Mnt,
-        p: &Path,
+        file: ScanFile<'_>,
     ) -> UserEvent<'a, FileScanData>
     where
         T: for<'e> KunaiEvent<'e> + Serialize,
     {
-        let cp = cache::Path::from(p.to_path_buf());
+        // a file swapped since the event fails the kernel metadata check instead of being scanned
+        let cp = match file.ebpf_meta {
+            Some(meta) => cache::Path::Bpf {
+                path: file.path.to_path_buf(),
+                ebpf_meta: Some(*meta),
+            },
+            None => cache::Path::from(file.path.to_path_buf()),
+        };
         // if the scanner is None, signatures stay at their (empty) default
         let scanning = self.file_scanner.is_some();
         let scan = self
@@ -1048,6 +1082,14 @@ impl EventSink<'_> {
         let (hashes, sigs, err) = match scan {
             Ok(scan) => (scan.hashes, scan.signatures, scan.scan_error),
             Err(e) => {
+                // a swap is a sign of attack: keep a trace in system logs like positive scans do
+                if matches!(e, cache::Error::FileModSinceKernelEvent(_)) {
+                    warn!(
+                        "file={} not scanned: {e}, triggered by event uuid={}",
+                        file.path.to_string_lossy(),
+                        event.info().event.uuid,
+                    );
+                }
                 let meta = FileMeta {
                     error: Some(format!("{e}")),
                     ..Default::default()
@@ -1083,19 +1125,19 @@ impl EventSink<'_> {
             None => return Err(anyhow!("namespace not found")),
         };
 
-        for p in event
+        for f in event
             .scannable_files()
-            .iter()
+            .into_iter()
             // we don't scan file paths being ?
-            .filter(|p| p.as_ref() != Path::new("?"))
+            .filter(|f| f.path != Path::new("?"))
         {
-            let mut event = self.file_scan_event(event, ns, p);
+            let mut event = self.file_scan_event(event, ns, f);
             // print a warning if a positive scan happens so that a trace
             // is kept in system logs
             if event.data.positives > 0 {
                 warn!(
                     "file={} matches detection signatures={:?} triggered by event uuid={}",
-                    p.to_string_lossy(),
+                    f.path.to_string_lossy(),
                     event.data.signatures,
                     event.info().event.uuid,
                 );
@@ -1670,6 +1712,8 @@ impl EventConsumer<'_> {
 
         let task = Process {
             image,
+            // procfs gives no kernel view of the image: its scans read it by path
+            image_ebpf_meta: None,
             command_line: p
                 .cmdline()
                 .map(|c| c.join(" "))
@@ -2069,17 +2113,16 @@ impl EventConsumer<'_> {
         parent_key: ProcKey,
         parent_task_info: TaskInfo,
     ) {
-        let image = {
-            if ti.is_kernel_thread() {
-                KERNEL_IMAGE.into()
-            } else {
-                seed.exe.to_path_buf()
-            }
+        let (image, image_ebpf_meta) = if ti.is_kernel_thread() {
+            (KERNEL_IMAGE.into(), None)
+        } else {
+            (seed.exe.to_path_buf(), seed.exe.metadata.into_opt())
         };
 
         self.table.insert_process(
             ti,
             image,
+            image_ebpf_meta,
             seed.argv.to_argv().join(" "),
             cgroups,
             parent_key,
@@ -2306,7 +2349,7 @@ impl EventConsumer<'_> {
 
                 if self.filter.is_enabled(Type::Clone) {
                     let std_info = self.build_std_event_info(e.info);
-                    let mut e = self.table.processes.clone_event(&std_info, e.data);
+                    let mut e = self.table.processes.clone_event(&std_info, &e.data);
                     self.sink.scan_and_print(&mut e);
                 }
             }
@@ -2358,10 +2401,10 @@ impl EventConsumer<'_> {
 
             EbpfEvent::MmapExec(e) => {
                 let std_info = self.build_std_event_info(e.info);
-                let mut e = self
-                    .table
-                    .processes
-                    .mmap_exec_event(&std_info, e.data, &mut self.sink);
+                let mut e =
+                    self.table
+                        .processes
+                        .mmap_exec_event(&std_info, &e.data, &mut self.sink);
                 self.sink.scan_and_print(&mut e);
             }
 
@@ -2410,7 +2453,7 @@ impl EventConsumer<'_> {
 
             EbpfEvent::File(e) => {
                 let std_info = self.build_std_event_info(e.info);
-                let mut e = self.table.processes.file_event(&std_info, e.data);
+                let mut e = self.table.processes.file_event(&std_info, &e.data);
                 self.sink.scan_and_print(&mut e);
             }
 
@@ -4795,6 +4838,7 @@ mod tests {
         consumer.table.insert_process(
             &task,
             PathBuf::from("/usr/bin/app"),
+            None,
             String::new(),
             &[],
             ProcKey::from(&parent),
@@ -5062,5 +5106,277 @@ mod tests {
             .filter(|line| line["info"]["event"]["name"] == "file_scan")
             .count();
         assert_eq!(scans, 1);
+    }
+
+    // scans files of events whose `field` is `path`, and prints every file_scan event
+    fn consumer_scanning(field: &str, path: &Path) -> (EventConsumer<'static>, TaskInfo) {
+        let scan_rule = format!(
+            "name: test.scan\nactions: [scan-files]\nmatches:\n  $file: {field} == \
+             '{}'\ncondition: $file\n",
+            path.display()
+        );
+        let filter_rule = "name: test.filter\ntype: filter\nmatches:\n  $scan: .info.event.name \
+                           == 'file_scan'\ncondition: $scan\n";
+        let mut consumer = consumer_with_rules(&[scan_rule, filter_rule.into()]);
+        consumer.sink.config.scanner.show_positive_file_scan = false;
+        consumer.sink.scan_events_enabled = true;
+        let mut compiler = yara_x::Compiler::new();
+        compiler
+            .add_source("rule evil { strings: $s = \"evil\" condition: $s }")
+            .unwrap();
+        consumer.sink.file_scanner = Some(Scanner::with_rules(compiler.build()));
+
+        let ns = Mnt::from_pid::<Mnt>(process::id()).unwrap();
+        consumer
+            .sink
+            .caches
+            .cache_mnt_ns(process::id() as i32, ns, None)
+            .unwrap();
+        let mut task = task_info(100, creds(1000));
+        task.namespaces.mnt = BpfOption::Some(ns.inum);
+        (consumer, task)
+    }
+
+    // `path` with its current metadata, as eBPF reports it
+    fn kernel_path(path: &Path) -> kunai_common::path::Path {
+        use kunai_common::time::Time;
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = fs::metadata(path).unwrap();
+        let mut p = kunai_common::path::Path::try_from(path.to_path_buf()).unwrap();
+        p.metadata = BpfOption::Some(kunai_common::path::Metadata {
+            ino: meta.ino(),
+            size: meta.size() as i64,
+            atime: Time::new(meta.atime(), meta.atime_nsec()),
+            mtime: Time::new(meta.mtime(), meta.mtime_nsec()),
+            ctime: Time::new(meta.ctime(), meta.ctime_nsec()),
+            ..Default::default()
+        });
+        p
+    }
+
+    fn execve_event_of_file(task: TaskInfo, exe: &Path) -> EbpfEvent {
+        let mut event = execve_event(task, b"");
+        let EbpfEvent::Execve(e) = &mut event else {
+            unreachable!("execve_event builds an execve");
+        };
+        e.data.executable = kernel_path(exe);
+        e.data.interpreter = e.data.executable;
+        event
+    }
+
+    fn file_event_of_file(etype: Type, task: TaskInfo, path: &Path) -> EbpfEvent {
+        EbpfEvent::File(Box::new(bpf_events::Event {
+            info: bpf_events::EventInfo {
+                etype,
+                process: task,
+                ..Default::default()
+            },
+            data: bpf_events::FileData {
+                path: kernel_path(path),
+            },
+        }))
+    }
+
+    fn mmap_exec_event_of_file(task: TaskInfo, path: &Path) -> EbpfEvent {
+        EbpfEvent::MmapExec(Box::new(bpf_events::Event {
+            info: bpf_events::EventInfo {
+                etype: Type::MmapExec,
+                process: task,
+                ..Default::default()
+            },
+            data: bpf_events::MmapExecData {
+                filename: kernel_path(path),
+            },
+        }))
+    }
+
+    // what an attacker does between the kernel event and the scan
+    fn swap_for_benign(path: &Path) {
+        let benign = path.with_extension("benign");
+        fs::write(&benign, b"benign").unwrap();
+        fs::rename(&benign, path).unwrap();
+    }
+
+    fn file_scans(consumer: &EventConsumer) -> Vec<serde_json::Value> {
+        output_lines(consumer)
+            .into_iter()
+            .filter(|line| line["info"]["event"]["name"] == "file_scan")
+            .collect()
+    }
+
+    fn assert_scanned_evil(scan: &serde_json::Value) {
+        assert_eq!(scan["data"]["positives"], 1);
+        assert_eq!(scan["data"]["scan_error"], serde_json::Value::Null);
+    }
+
+    fn assert_swap_detected(scan: &serde_json::Value) {
+        assert_eq!(scan["data"]["positives"], 0);
+        let error = scan["data"]["scan_error"].as_str().unwrap();
+        assert!(error.contains("changed since kernel event"), "{error}");
+    }
+
+    #[test]
+    fn execve_scan_files_scans_the_executed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+
+        consumer.handle_event(execve_event_of_file(task, &exe));
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_scanned_evil(&scans[0]);
+    }
+
+    #[test]
+    fn execve_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        let event = execve_event_of_file(task, &exe);
+
+        swap_for_benign(&exe);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_swap_detected(&scans[0]);
+    }
+
+    #[test]
+    fn tracked_exe_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        consumer.handle_event(execve_event_of_file(task, &exe));
+
+        // the exe of a later event comes from the process table
+        swap_for_benign(&exe);
+        consumer.handle_event(prctl_event(task));
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 2);
+        assert_scanned_evil(&scans[0]);
+        assert_swap_detected(&scans[1]);
+    }
+
+    #[test]
+    fn mmap_exec_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.so");
+        fs::write(&lib, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.mapped.path", &lib);
+        let event = mmap_exec_event_of_file(task, &lib);
+
+        swap_for_benign(&lib);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_swap_detected(&scans[0]);
+    }
+
+    #[test]
+    fn file_event_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.path", &path);
+        let event = file_event_of_file(Type::Read, task, &path);
+
+        swap_for_benign(&path);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_swap_detected(&scans[0]);
+    }
+
+    #[test]
+    fn write_event_scan_files_scans_the_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.path", &path);
+        // the probe reads the metadata before the data is written
+        let event = file_event_of_file(Type::Write, task, &path);
+
+        fs::write(&path, b"evil").unwrap();
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_scanned_evil(&scans[0]);
+    }
+
+    #[test]
+    fn execve_scan_files_detects_a_swapped_interpreter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, interpreter) = (dir.path().join("script"), dir.path().join("interpreter"));
+        fs::write(&script, b"#!interpreter").unwrap();
+        fs::write(&interpreter, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.interpreter.path", &interpreter);
+        let mut event = execve_event_of_file(task, &script);
+        let EbpfEvent::Execve(e) = &mut event else {
+            unreachable!("execve_event_of_file builds an execve");
+        };
+        e.data.interpreter = kernel_path(&interpreter);
+
+        swap_for_benign(&interpreter);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        let interpreter_scans: Vec<_> = scans
+            .iter()
+            .filter(|scan| scan["data"]["path"] == interpreter.to_str().unwrap())
+            .collect();
+        assert_eq!(interpreter_scans.len(), 1);
+        assert_swap_detected(interpreter_scans[0]);
+    }
+
+    #[test]
+    fn cloned_exe_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        let mut event = clone_event(task, TaskInfo::default());
+        let EbpfEvent::Clone(e) = &mut event else {
+            unreachable!("clone_event builds a clone");
+        };
+        e.data.executable = kernel_path(&exe);
+        consumer.handle_event(event);
+
+        // the exe of a later event comes from the process table, seeded by the clone
+        swap_for_benign(&exe);
+        consumer.handle_event(prctl_event(task));
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 2);
+        assert_scanned_evil(&scans[0]);
+        assert_swap_detected(&scans[1]);
+    }
+
+    #[test]
+    fn procfs_exe_scan_files_reads_the_file_by_path() {
+        let (mut child, mut victim) = spawn_victim();
+        let process = procfs::process::Process::new(victim.tgid).unwrap();
+        let exe = process.exe().unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        consumer.set_task_from_procfs(&process).unwrap();
+        victim.namespaces.mnt = task.namespaces.mnt;
+
+        consumer.handle_event(prctl_event(victim));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // with no eBPF metadata to check, the scan neither fails nor asks for it
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0]["data"]["scan_error"], serde_json::Value::Null);
     }
 }

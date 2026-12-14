@@ -11,6 +11,7 @@ use kunai::info::{ProcKey, StdEventInfo, TaskKey};
 use kunai::util::tgkill;
 use kunai_common::bpf_events::TaskInfo;
 use kunai_common::creds;
+use kunai_common::path::Metadata;
 use kunai_common::user_ns::UserNs;
 
 const MAX_ANCESTORS: usize = 1024;
@@ -19,6 +20,8 @@ const MAX_ANCESTORS: usize = 1024;
 #[derive(Debug, Clone)]
 pub(crate) struct Process {
     pub(crate) image: PathBuf,
+    // what eBPF saw of `image` at execve or clone, `None` if unknown
+    pub(crate) image_ebpf_meta: Option<Metadata>,
     pub(crate) command_line: String,
     pub(crate) pid: i32,
     pub(crate) leader: TaskKey,
@@ -334,10 +337,13 @@ impl ProcessTable {
     }
 
     /// Registers the process `ti` belongs to and links it to its parent.
+    // each argument is a distinct Process field, a struct would only rename them
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn insert_process(
         &mut self,
         ti: &TaskInfo,
         image: PathBuf,
+        image_ebpf_meta: Option<Metadata>,
         command_line: String,
         cgroups: &[String],
         parent_key: ProcKey,
@@ -359,6 +365,7 @@ impl ProcessTable {
             pk,
             Process {
                 image,
+                image_ebpf_meta,
                 command_line,
                 pid: ti.tgid,
                 // the process may first be seen from a non-leader thread
@@ -434,6 +441,7 @@ mod tests {
         });
         Process {
             image: image.into(),
+            image_ebpf_meta: None,
             command_line: String::new(),
             pid,
             leader,
@@ -756,6 +764,7 @@ mod tests {
         t.insert_process(
             &sibling,
             "/bin/app".into(),
+            None,
             String::new(),
             &[],
             init,

@@ -152,6 +152,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   thread rewriting the address buffer during a blocking connect can no
   longer change the reported destination, and connects made through
   io_uring or TCP Fast Open (`sendto` with `MSG_FASTOPEN`) are reported.
+- `scan-files` checks a file against what eBPF saw of it (inode, size,
+  mtime, ctime) before scanning, so a file renamed over, or replaced by a
+  symlink, after the event is not scanned in its place. A mismatch gives a
+  `file changed since kernel event` scan error and a warning in the logs.
+  Checked: execve executable and interpreter, `mmap_exec` mapped file,
+  `read`, `read_config` and `write_close` paths, and the process executable
+  of other events. Not checked (scanned by path): `write`, `write_config`,
+  `file_create`, the new name of `file_rename`, and executables of
+  processes found at startup. Legitimate changes give the same error:
+  - the process executable is compared with its state at execve or
+    clone, so after a `chmod`, `chown`, `setcap`, relabel or hard link on
+    a running binary, its later scans fail until the process exits;
+  - a file changed between the kernel event and the scan, such as a
+    growing log file after a `read` event, fails;
+  - after a package upgrade replaces a binary, processes still running
+    the old version fail to scan it: the path now holds a different
+    file. Previously the new file was scanned and reported as theirs.
 
 ### Fixed
 
