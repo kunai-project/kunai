@@ -5110,15 +5110,16 @@ mod tests {
         assert_eq!(scans, 1);
     }
 
-    // scans files of events whose `field` is `path`, and prints every event of task 100
+    // scans files of events whose `field` is `path`, and prints every file_scan event
     fn consumer_scanning(field: &str, path: &Path) -> (EventConsumer<'static>, TaskInfo) {
         let scan_rule = format!(
             "name: test.scan\nactions: [scan-files]\nmatches:\n  $file: {field} == \
              '{}'\ncondition: $file\n",
             path.display()
         );
-        let mut consumer =
-            consumer_with_rules(&[scan_rule, task_rule("name: test.filter\ntype: filter", 100)]);
+        let filter_rule = "name: test.filter\ntype: filter\nmatches:\n  $scan: .info.event.name \
+                           == 'file_scan'\ncondition: $scan\n";
+        let mut consumer = consumer_with_rules(&[scan_rule, filter_rule.into()]);
         consumer.sink.config.scanner.show_positive_file_scan = false;
         consumer.sink.scan_events_enabled = true;
         let mut compiler = yara_x::Compiler::new();
@@ -5166,10 +5167,10 @@ mod tests {
         event
     }
 
-    fn read_event_of_file(task: TaskInfo, path: &Path) -> EbpfEvent {
+    fn file_event_of_file(etype: Type, task: TaskInfo, path: &Path) -> EbpfEvent {
         EbpfEvent::File(Box::new(bpf_events::Event {
             info: bpf_events::EventInfo {
-                etype: Type::Read,
+                etype,
                 process: task,
                 ..Default::default()
             },
@@ -5287,7 +5288,7 @@ mod tests {
         let path = dir.path().join("file");
         fs::write(&path, b"evil").unwrap();
         let (mut consumer, task) = consumer_scanning(".data.path", &path);
-        let event = read_event_of_file(task, &path);
+        let event = file_event_of_file(Type::Read, task, &path);
 
         swap_for_benign(&path);
         consumer.handle_event(event);
@@ -5295,5 +5296,89 @@ mod tests {
         let scans = file_scans(&consumer);
         assert_eq!(scans.len(), 1);
         assert_swap_detected(&scans[0]);
+    }
+
+    #[test]
+    fn write_event_scan_files_scans_the_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.path", &path);
+        // the probe reads the metadata before the data is written
+        let event = file_event_of_file(Type::Write, task, &path);
+
+        fs::write(&path, b"evil").unwrap();
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_scanned_evil(&scans[0]);
+    }
+
+    #[test]
+    fn execve_scan_files_detects_a_swapped_interpreter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, interpreter) = (dir.path().join("script"), dir.path().join("interpreter"));
+        fs::write(&script, b"#!interpreter").unwrap();
+        fs::write(&interpreter, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.interpreter.path", &interpreter);
+        let mut event = execve_event_of_file(task, &script);
+        let EbpfEvent::Execve(e) = &mut event else {
+            unreachable!("execve_event_of_file builds an execve");
+        };
+        e.data.interpreter = kernel_path(&interpreter);
+
+        swap_for_benign(&interpreter);
+        consumer.handle_event(event);
+
+        let scans = file_scans(&consumer);
+        let interpreter_scans: Vec<_> = scans
+            .iter()
+            .filter(|scan| scan["data"]["path"] == interpreter.to_str().unwrap())
+            .collect();
+        assert_eq!(interpreter_scans.len(), 1);
+        assert_swap_detected(interpreter_scans[0]);
+    }
+
+    #[test]
+    fn cloned_exe_scan_files_detects_a_swapped_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        fs::write(&exe, b"evil").unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        let mut event = clone_event(task, TaskInfo::default());
+        let EbpfEvent::Clone(e) = &mut event else {
+            unreachable!("clone_event builds a clone");
+        };
+        e.data.executable = kernel_path(&exe);
+        consumer.handle_event(event);
+
+        // the exe of a later event comes from the process table, seeded by the clone
+        swap_for_benign(&exe);
+        consumer.handle_event(prctl_event(task));
+
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 2);
+        assert_scanned_evil(&scans[0]);
+        assert_swap_detected(&scans[1]);
+    }
+
+    #[test]
+    fn procfs_exe_scan_files_reads_the_file_by_path() {
+        let (mut child, mut victim) = spawn_victim();
+        let process = procfs::process::Process::new(victim.tgid).unwrap();
+        let exe = process.exe().unwrap();
+        let (mut consumer, task) = consumer_scanning(".data.exe.path", &exe);
+        consumer.set_task_from_procfs(&process).unwrap();
+        victim.namespaces.mnt = task.namespaces.mnt;
+
+        consumer.handle_event(prctl_event(victim));
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // with no eBPF metadata to check, the scan neither fails nor asks for it
+        let scans = file_scans(&consumer);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0]["data"]["scan_error"], serde_json::Value::Null);
     }
 }
