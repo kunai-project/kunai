@@ -338,7 +338,7 @@ impl ProcessTable {
 
     /// Registers the process `ti` belongs to and links it to its parent.
     // each argument is a distinct Process field, a struct would only rename them
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn insert_process(
         &mut self,
         ti: &TaskInfo,

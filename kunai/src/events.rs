@@ -274,6 +274,7 @@ pub trait Scannable {
 }
 
 /// A file a `scan-files` action reads.
+#[derive(Debug, Clone, Copy)]
 pub struct ScanFile<'a> {
     pub path: &'a Path,
     /// what eBPF saw of the file at event time, checked before reading so that a
@@ -601,12 +602,12 @@ pub struct ExecveData<'src> {
     pub exe: Arc<Hashes>,
     #[serde(skip)]
     #[getter(skip)]
-    pub exe_ebpf_meta: Option<Metadata>,
+    pub exe_ebpf_meta: Option<&'src Metadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpreter: Option<Arc<Hashes>>,
     #[serde(skip)]
     #[getter(skip)]
-    pub interpreter_ebpf_meta: Option<Metadata>,
+    pub interpreter_ebpf_meta: Option<&'src Metadata>,
 }
 
 impl Scannable for ExecveData<'_> {
@@ -614,12 +615,12 @@ impl Scannable for ExecveData<'_> {
     fn scannable_files(&self) -> Vec<ScanFile<'_>> {
         let mut v = vec![ScanFile {
             path: self.exe.path.as_ref(),
-            ebpf_meta: self.exe_ebpf_meta.as_ref(),
+            ebpf_meta: self.exe_ebpf_meta,
         }];
         if let Some(interp) = self.interpreter.as_ref() {
             v.push(ScanFile {
                 path: interp.path.as_ref(),
-                ebpf_meta: self.interpreter_ebpf_meta.as_ref(),
+                ebpf_meta: self.interpreter_ebpf_meta,
             });
         }
         v
@@ -887,7 +888,7 @@ def_user_data!(
         pub mapped: Arc<Hashes>,
         #[serde(skip)]
         #[getter(skip)]
-        pub mapped_ebpf_meta: Option<Metadata>,
+        pub mapped_ebpf_meta: Option<&'src Metadata>,
     }
 );
 
@@ -898,7 +899,7 @@ impl Scannable for MmapExecData<'_> {
             self.exe.scannable(),
             ScanFile {
                 path: self.mapped.path.as_ref(),
-                ebpf_meta: self.mapped_ebpf_meta.as_ref(),
+                ebpf_meta: self.mapped_ebpf_meta,
             },
         ]
     }
@@ -1110,7 +1111,7 @@ def_user_data!(
         pub path: RawPath<'src>,
         #[serde(skip)]
         #[getter(skip)]
-        pub path_ebpf_meta: Option<Metadata>,
+        pub path_ebpf_meta: Option<&'src Metadata>,
     }
 );
 
@@ -1127,7 +1128,7 @@ impl Scannable for FileData<'_> {
             self.exe.scannable(),
             ScanFile {
                 path: self.path.as_ref(),
-                ebpf_meta: self.path_ebpf_meta.as_ref(),
+                ebpf_meta: self.path_ebpf_meta,
             },
         ]
     }

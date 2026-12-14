@@ -197,7 +197,7 @@ impl Processes {
         &'src self,
         sink: &mut EventSink,
         info: &'src StdEventInfo,
-        bpf_data: &bpf_events::ExecveData,
+        bpf_data: &'src bpf_events::ExecveData,
     ) -> UserEvent<'src, ExecveData<'src>> {
         let opt_mnt_ns = EventConsumer::task_mnt_ns(&info.bpf);
 
@@ -206,7 +206,7 @@ impl Processes {
         let (interpreter, interpreter_ebpf_meta) = if bpf_data.executable != bpf_data.interpreter {
             (
                 Some(sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&bpf_data.interpreter))),
-                bpf_data.interpreter.metadata.into_opt(),
+                bpf_data.interpreter.metadata.as_ref().into_opt(),
             )
         } else {
             (None, None)
@@ -218,7 +218,7 @@ impl Processes {
             parent_exe: self.get_parent_image(info),
             command_line: self.get_command_line(info.process_key()),
             exe,
-            exe_ebpf_meta: bpf_data.executable.metadata.into_opt(),
+            exe_ebpf_meta: bpf_data.executable.metadata.as_ref().into_opt(),
             interpreter,
             interpreter_ebpf_meta,
         };
@@ -313,7 +313,7 @@ impl Processes {
     fn file_event<'src>(
         &'src self,
         info: &'src StdEventInfo,
-        bpf_data: bpf_events::FileData,
+        bpf_data: &'src bpf_events::FileData,
     ) -> UserEvent<'src, FileData<'src>> {
         let (exe, command_line) = self.get_exe_and_command_line(info);
         // these probes read the metadata before the data is written, so it never matches later
@@ -330,7 +330,7 @@ impl Processes {
             path_ebpf_meta: if is_written_after_event {
                 None
             } else {
-                bpf_data.path.metadata.into_opt()
+                bpf_data.path.metadata.as_ref().into_opt()
             },
         };
 
@@ -607,12 +607,12 @@ impl Processes {
     fn mmap_exec_event<'src>(
         &'src self,
         info: &'src StdEventInfo,
-        bpf_data: bpf_events::MmapExecData,
+        bpf_data: &'src bpf_events::MmapExecData,
         sink: &mut EventSink,
     ) -> UserEvent<'src, kunai::events::MmapExecData<'src>> {
-        let filename = bpf_data.filename;
+        let filename = &bpf_data.filename;
         let opt_mnt_ns = EventConsumer::task_mnt_ns(&info.bpf);
-        let mmapped_hashes = sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(&filename));
+        let mmapped_hashes = sink.get_hashes_in_ns(opt_mnt_ns, &cache::Path::from(filename));
 
         let (exe, command_line) = self.get_exe_and_command_line(info);
 
@@ -621,7 +621,7 @@ impl Processes {
             command_line,
             exe,
             mapped: mmapped_hashes,
-            mapped_ebpf_meta: filename.metadata.into_opt(),
+            mapped_ebpf_meta: filename.metadata.as_ref().into_opt(),
         };
 
         UserEvent::new(data, info)
@@ -1061,7 +1061,7 @@ impl EventSink<'_> {
         &mut self,
         event: &'a T,
         ns: Mnt,
-        file: &ScanFile,
+        file: ScanFile<'_>,
     ) -> UserEvent<'a, FileScanData>
     where
         T: for<'e> KunaiEvent<'e> + Serialize,
@@ -1127,7 +1127,7 @@ impl EventSink<'_> {
 
         for f in event
             .scannable_files()
-            .iter()
+            .into_iter()
             // we don't scan file paths being ?
             .filter(|f| f.path != Path::new("?"))
         {
@@ -2113,12 +2113,10 @@ impl EventConsumer<'_> {
         parent_key: ProcKey,
         parent_task_info: TaskInfo,
     ) {
-        let (image, image_ebpf_meta) = {
-            if ti.is_kernel_thread() {
-                (KERNEL_IMAGE.into(), None)
-            } else {
-                (seed.exe.to_path_buf(), seed.exe.metadata.into_opt())
-            }
+        let (image, image_ebpf_meta) = if ti.is_kernel_thread() {
+            (KERNEL_IMAGE.into(), None)
+        } else {
+            (seed.exe.to_path_buf(), seed.exe.metadata.into_opt())
         };
 
         self.table.insert_process(
@@ -2403,10 +2401,10 @@ impl EventConsumer<'_> {
 
             EbpfEvent::MmapExec(e) => {
                 let std_info = self.build_std_event_info(e.info);
-                let mut e = self
-                    .table
-                    .processes
-                    .mmap_exec_event(&std_info, e.data, &mut self.sink);
+                let mut e =
+                    self.table
+                        .processes
+                        .mmap_exec_event(&std_info, &e.data, &mut self.sink);
                 self.sink.scan_and_print(&mut e);
             }
 
@@ -2455,7 +2453,7 @@ impl EventConsumer<'_> {
 
             EbpfEvent::File(e) => {
                 let std_info = self.build_std_event_info(e.info);
-                let mut e = self.table.processes.file_event(&std_info, e.data);
+                let mut e = self.table.processes.file_event(&std_info, &e.data);
                 self.sink.scan_and_print(&mut e);
             }
 
