@@ -383,6 +383,42 @@ mod test {
         }
     }
 
+    #[test]
+    fn decode_rejects_truncated_sample() {
+        let mut exit = unsafe { std::mem::zeroed::<ExitEvent>() };
+        exit.info.etype = Type::Exit;
+        let b = exit.encode();
+        // the type is readable, but the event misses its last byte,
+        // wherever the sample wraps
+        let short = &b[..b.len() - 1];
+        for split in 0..=short.len() {
+            assert!(
+                matches!(
+                    EbpfEvent::from_sample(&short[..split], &short[split..]),
+                    Err(DecoderError::SizeDontMatch)
+                ),
+                "split={split}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_ignores_bytes_after_event() {
+        let mut exit = unsafe { std::mem::zeroed::<ExitEvent>() };
+        exit.info.etype = Type::Exit;
+        exit.data.error_code = 0x1234_5678_9abc;
+        // perf samples are padded, so a sample may be longer than its event
+        let mut b = exit.encode().to_vec();
+        b.extend_from_slice(&[0xff; 16]);
+        for split in 0..=b.len() {
+            let EbpfEvent::Exit(d) = EbpfEvent::from_sample(&b[..split], &b[split..]).unwrap()
+            else {
+                panic!("wrong event decoded at split={split}")
+            };
+            assert_eq!(d.data.error_code, exit.data.error_code, "split={split}");
+        }
+    }
+
     fn task_with_comm(comm: &[u8]) -> TaskInfo {
         let mut ti = TaskInfo::default();
         ti.comm[..comm.len()].copy_from_slice(comm);
