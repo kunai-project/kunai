@@ -100,6 +100,8 @@ const PAGE_SIZE: usize = 4096;
 const KERNEL_IMAGE: &str = "kernel";
 // largest event seen in real logs is ~1.8 KiB
 const JSON_BUF_MAX_CAP: usize = 4 * 1024;
+/// Capacity of the buffer batching unbuffered stdout and stderr output.
+const OUTPUT_BUF_CAP: usize = 8 * 1024;
 
 /// What execve and clone events carry to build a [`Process`] and its [`Task`].
 struct ProcSeed<'a> {
@@ -839,12 +841,24 @@ pub enum Output {
 }
 
 impl Output {
-    fn stdout() -> Self {
-        Self::Stdout(BufWriter::new(std::io::stdout()))
+    // buffered output keeps the behaviour it had: stdout writes every line
+    // through and stderr is unbuffered, which a zero capacity passes on
+    fn capacity(buffered: bool) -> usize {
+        if buffered { 0 } else { OUTPUT_BUF_CAP }
     }
 
-    fn stderr() -> Self {
-        Self::Stderr(BufWriter::new(std::io::stderr()))
+    fn stdout(buffered: bool) -> Self {
+        Self::Stdout(BufWriter::with_capacity(
+            Self::capacity(buffered),
+            std::io::stdout(),
+        ))
+    }
+
+    fn stderr(buffered: bool) -> Self {
+        Self::Stderr(BufWriter::with_capacity(
+            Self::capacity(buffered),
+            std::io::stderr(),
+        ))
     }
 }
 
@@ -922,6 +936,8 @@ struct EventSink<'s> {
     // set by the live consumer, which flushes unbuffered output when its
     // queue is empty instead of after every event
     flush_when_idle: bool,
+    // when output written since the last flush started to wait
+    pending_since: Option<time::Instant>,
 }
 
 struct EventConsumer<'s> {
@@ -947,10 +963,23 @@ fn creds_diverged(
     !last_reported.is_some_and(|reported| reported == current)
 }
 
+/// Writes out output waiting since `pending`, if any.
+fn flush_pending(output: &mut Output, pending: &mut Option<time::Instant>) {
+    if pending.take().is_some() {
+        output.flush().expect("failed to flush output");
+    }
+}
+
 impl EventSink<'_> {
     fn get_hashes_in_ns(&mut self, ns: Option<Mnt>, p: &cache::Path) -> Arc<Hashes> {
         if let Some(ns) = ns {
-            match self.caches.get_hashes_in_ns(ns, p, &self.magic_db) {
+            // reading a file can block for long, output must not wait on it
+            let (output, pending) = (&mut self.output, &mut self.pending_since);
+            let before_read = || flush_pending(output, pending);
+            match self
+                .caches
+                .get_hashes_in_ns(ns, p, &self.magic_db, before_read)
+            {
                 Ok(h) => h,
                 Err(e) => {
                     let meta = FileMeta {
@@ -1081,9 +1110,12 @@ impl EventSink<'_> {
         };
         // if the scanner is None, signatures stay at their (empty) default
         let scanning = self.file_scanner.is_some();
-        let scan = self
-            .caches
-            .get_scan_in_ns(ns, &cp, self.file_scanner.as_mut(), &self.magic_db);
+        let (output, pending) = (&mut self.output, &mut self.pending_since);
+        let scan =
+            self.caches
+                .get_scan_in_ns(ns, &cp, self.file_scanner.as_mut(), &self.magic_db, || {
+                    flush_pending(output, pending)
+                });
         let (hashes, sigs, err) = match scan {
             Ok(scan) => (scan.hashes, scan.signatures, scan.scan_error),
             Err(e) => {
@@ -1181,8 +1213,12 @@ impl EventSink<'_> {
                 // if output is unbuffered we flush it
                 // unbuffered output allow to have logs written in near
                 // real-time into output file
-                if !self.config.output.buffered && !self.flush_when_idle {
-                    self.output.flush().expect("failed to flush output");
+                if !self.config.output.buffered {
+                    if self.flush_when_idle {
+                        self.pending_since.get_or_insert_with(time::Instant::now);
+                    } else {
+                        self.output.flush().expect("failed to flush output");
+                    }
                 }
                 return true;
             }
@@ -1193,8 +1229,17 @@ impl EventSink<'_> {
 
     /// Writes out everything serialized so far, unless output is buffered.
     fn flush_unbuffered_output(&mut self) {
-        if !self.config.output.buffered {
-            self.output.flush().expect("failed to flush output");
+        flush_pending(&mut self.output, &mut self.pending_since);
+    }
+
+    /// Writes out what was serialized, if the oldest of it waited the
+    /// longest time allowed, see [config::Output::max_flush_delay].
+    fn flush_overdue_output(&mut self) {
+        if self
+            .pending_since
+            .is_some_and(|t| t.elapsed() >= self.config.output.max_flush_delay())
+        {
+            self.flush_unbuffered_output();
         }
     }
 
@@ -1244,8 +1289,8 @@ impl EventConsumer<'_> {
         };
 
         let out = match output.as_str() {
-            "/dev/stdout" => Output::stdout(),
-            "/dev/stderr" => Output::stderr(),
+            "/dev/stdout" => Output::stdout(config.output.buffered),
+            "/dev/stderr" => Output::stderr(config.output.buffered),
             v => {
                 let path = PathBuf::from(v);
 
@@ -1313,6 +1358,7 @@ impl EventConsumer<'_> {
                 scan_events_enabled,
                 actions_enabled: true,
                 flush_when_idle: false,
+                pending_since: None,
             },
         };
 
@@ -3853,8 +3899,9 @@ impl Command {
 
     /// Next event of the consumer queue. Output is flushed whenever no event
     /// is waiting, so that it is written in batches under load and without
-    /// delay otherwise.
+    /// delay otherwise, and once its oldest part waited too long.
     fn next_event(cons: &mut EventConsumer, receiver: &Receiver<EbpfEvent>) -> Option<EbpfEvent> {
+        cons.sink.flush_overdue_output();
         match receiver.try_recv() {
             Ok(evt) => Some(evt),
             Err(TryRecvError::Empty) => {
@@ -4223,6 +4270,7 @@ WantedBy=sysinit.target"#,
             rotate_interval: Some(Duration::from_mins(15)),
             max_size: Some(huby::ByteSize::from_gb(1)),
             buffered: false,
+            max_flush_delay: None,
         });
 
         let mut overwrite_config = !config_path.exists();
@@ -4486,6 +4534,7 @@ mod tests {
                 scan_events_enabled: false,
                 actions_enabled: true,
                 flush_when_idle: false,
+                pending_since: None,
             },
         }
     }
@@ -4518,6 +4567,90 @@ mod tests {
         assert!(Command::next_event(&mut c, &receiver).is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":1}\n");
         late.join().unwrap();
+    }
+
+    // consumer writing to an events file of `dir`, as the live consumer does
+    fn file_output_consumer(
+        dir: &std::path::Path,
+        max_flush_delay: Option<Duration>,
+    ) -> (EventConsumer<'static>, PathBuf) {
+        let path = dir.join("events.json");
+        let mut config = Config::default();
+        config.output.path = path.to_string_lossy().into();
+        config.output.max_flush_delay = max_flush_delay;
+        let mut c = event_consumer();
+        c.sink.output = EventConsumer::prepare_output(&config).unwrap();
+        c.sink.config = config;
+        c.sink.flush_when_idle = true;
+        (c, path)
+    }
+
+    #[test]
+    fn output_flushed_once_overdue_while_events_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = file_output_consumer(dir.path(), Some(Duration::from_millis(20)));
+        let (sender, receiver) = mpsc::sync_channel(4);
+        for _ in 0..3 {
+            sender.send(prctl_event(task_info(100, creds(0)))).unwrap();
+        }
+
+        // the queue never empties, yet output waits no longer than allowed
+        assert!(Command::next_event(&mut c, &receiver).is_some());
+        c.sink.serialize_print(&serde_json::json!({"n": 1}));
+        assert!(Command::next_event(&mut c, &receiver).is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        thread::sleep(Duration::from_millis(25));
+        assert!(Command::next_event(&mut c, &receiver).is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":1}\n");
+    }
+
+    #[test]
+    fn output_flushed_before_reading_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = file_output_consumer(dir.path(), None);
+        let ns: Mnt = Mnt::from_pid(process::id()).expect("own mount namespace");
+        c.sink
+            .caches
+            .cache_mnt_ns(process::id() as i32, ns, None)
+            .expect("own namespace opens");
+        let hashed = dir.path().join("hashed");
+        fs::write(&hashed, "content").unwrap();
+
+        c.sink.serialize_print(&serde_json::json!({"n": 1}));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        // hashing reads the file, which may block for long
+        c.sink
+            .get_hashes_in_ns(Some(ns), &cache::Path::from(hashed));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":1}\n");
+    }
+
+    #[test]
+    fn output_flushed_at_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, path) = file_output_consumer(dir.path(), None);
+        c.sink.serialize_print(&serde_json::json!({"n": 1}));
+        let (sender, receiver) = mpsc::sync_channel::<EbpfEvent>(1);
+        drop(sender);
+
+        Command::consume(c, receiver);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":1}\n");
+    }
+
+    #[test]
+    fn buffered_stdout_and_stderr_keep_their_own_buffering() {
+        // stdout then writes every line through, stderr writes everything
+        let Output::Stdout(o) = Output::stdout(true) else {
+            panic!("stdout output")
+        };
+        assert_eq!(o.capacity(), 0);
+        let Output::Stderr(o) = Output::stderr(true) else {
+            panic!("stderr output")
+        };
+        assert_eq!(o.capacity(), 0);
+        let Output::Stdout(o) = Output::stdout(false) else {
+            panic!("stdout output")
+        };
+        assert_eq!(o.capacity(), OUTPUT_BUF_CAP);
     }
 
     fn task_info(pid: i32, creds: creds::Creds) -> TaskInfo {
