@@ -361,6 +361,28 @@ mod test {
         assert_eq!(d.data.error_code, 42);
     }
 
+    #[test]
+    fn decode_at_every_wrap_point() {
+        let mut execve = unsafe { std::mem::zeroed::<ExecveEvent>() };
+        execve.info.etype = Type::Execve;
+        for (i, b) in execve.data.argv.buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        execve.data.rc = 0x5a5a_1234;
+
+        let b = execve.encode();
+        // a sample wraps at any byte of the ring buffer, header included
+        for split in 0..=b.len() {
+            let EbpfEvent::Execve(d) = EbpfEvent::from_sample(&b[..split], &b[split..]).unwrap()
+            else {
+                panic!("wrong event decoded at split={split}")
+            };
+            assert!(matches!(d.info.etype, Type::Execve), "split={split}");
+            assert_eq!(d.data.argv.buf, execve.data.argv.buf, "split={split}");
+            assert_eq!(d.data.rc, execve.data.rc, "split={split}");
+        }
+    }
+
     fn task_with_comm(comm: &[u8]) -> TaskInfo {
         let mut ti = TaskInfo::default();
         ti.comm[..comm.len()].copy_from_slice(comm);

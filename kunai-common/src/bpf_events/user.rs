@@ -141,14 +141,11 @@ impl EbpfEvent {
 
                 let mut buf = [0u8; $src::size_of()];
 
-                for (i, b) in head
-                    .iter()
-                    .chain(tail.iter())
-                    .take($src::size_of())
-                    .enumerate()
-                {
-                    buf[i] = *b;
-                }
+                // a sample is split in two only when it wraps around the
+                // ring buffer, so copy each part as a slice
+                let split = head.len().min($src::size_of());
+                buf[..split].copy_from_slice(&head[..split]);
+                buf[split..].copy_from_slice(&tail[..$src::size_of() - split]);
 
                 let e: $src = unsafe { core::mem::transmute::<[u8; $src::size_of()], $src>(buf) };
                 e
