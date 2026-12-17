@@ -61,7 +61,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::IpAddr;
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -71,7 +71,7 @@ use std::str::FromStr;
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
 use std::time::{self, Duration};
 use std::{process, thread, vec};
@@ -828,8 +828,10 @@ impl Read for Input {
 }
 
 pub enum Output {
-    Stdout(std::io::Stdout),
-    Stderr(std::io::Stderr),
+    // buffered here, as stdout writes every line through and stderr is
+    // unbuffered, so that batching can be decided by the caller
+    Stdout(BufWriter<std::io::Stdout>),
+    Stderr(BufWriter<std::io::Stderr>),
     // variant too big, boxing suggested by clippy
     File(Box<firo::File>),
     #[cfg(test)]
@@ -838,11 +840,11 @@ pub enum Output {
 
 impl Output {
     fn stdout() -> Self {
-        Self::Stdout(std::io::stdout())
+        Self::Stdout(BufWriter::new(std::io::stdout()))
     }
 
     fn stderr() -> Self {
-        Self::Stderr(std::io::stderr())
+        Self::Stderr(BufWriter::new(std::io::stderr()))
     }
 }
 
@@ -917,6 +919,9 @@ struct EventSink<'s> {
     scan_events_enabled: bool,
     // actions target live processes and files, so replay disables them
     actions_enabled: bool,
+    // set by the live consumer, which flushes unbuffered output when its
+    // queue is empty instead of after every event
+    flush_when_idle: bool,
 }
 
 struct EventConsumer<'s> {
@@ -1176,7 +1181,7 @@ impl EventSink<'_> {
                 // if output is unbuffered we flush it
                 // unbuffered output allow to have logs written in near
                 // real-time into output file
-                if !self.config.output.buffered {
+                if !self.config.output.buffered && !self.flush_when_idle {
                     self.output.flush().expect("failed to flush output");
                 }
                 return true;
@@ -1184,6 +1189,13 @@ impl EventSink<'_> {
             Err(e) => error!("failed to serialize event to json: {e}"),
         }
         false
+    }
+
+    /// Writes out everything serialized so far, unless output is buffered.
+    fn flush_unbuffered_output(&mut self) {
+        if !self.config.output.buffered {
+            self.output.flush().expect("failed to flush output");
+        }
     }
 
     fn scan_and_print<T>(&mut self, event: &mut T) -> bool
@@ -1300,6 +1312,7 @@ impl EventConsumer<'_> {
                 magic_db: magic_db::load().map_err(|e| anyhow!("failed to open magic-db: {e}"))?,
                 scan_events_enabled,
                 actions_enabled: true,
+                flush_when_idle: false,
             },
         };
 
@@ -3838,7 +3851,22 @@ impl Command {
         res
     }
 
+    /// Next event of the consumer queue. Output is flushed whenever no event
+    /// is waiting, so that it is written in batches under load and without
+    /// delay otherwise.
+    fn next_event(cons: &mut EventConsumer, receiver: &Receiver<EbpfEvent>) -> Option<EbpfEvent> {
+        match receiver.try_recv() {
+            Ok(evt) => Some(evt),
+            Err(TryRecvError::Empty) => {
+                cons.sink.flush_unbuffered_output();
+                receiver.recv().ok()
+            }
+            Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
     fn consume(mut cons: EventConsumer, receiver: Receiver<EbpfEvent>) {
+        cons.sink.flush_when_idle = true;
         #[cfg(debug_assertions)]
         let mut last_ts = 0;
         #[cfg(debug_assertions)]
@@ -3846,7 +3874,7 @@ impl Command {
         #[cfg(debug_assertions)]
         let mut last_batch = 0;
 
-        while let Ok(evt) = receiver.recv() {
+        while let Some(evt) = Self::next_event(&mut cons, &receiver) {
             // this is a debug_assertion testing that events arrive in
             // the order they were generated in eBPF. At this time
             // encoded event's timestamp is the one generated in eBPF
@@ -3874,6 +3902,8 @@ impl Command {
 
             cons.handle_event(evt);
         }
+        // the reader has stopped, so whatever is still buffered goes out now
+        cons.sink.flush_unbuffered_output();
     }
 
     /// Runs the event producer until a shutdown signal, reloading it when it
@@ -4455,8 +4485,39 @@ mod tests {
                 magic_db: magic_db::load().unwrap(),
                 scan_events_enabled: false,
                 actions_enabled: true,
+                flush_when_idle: false,
             },
         }
+    }
+
+    #[test]
+    fn output_flushed_when_queue_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.json");
+        let mut config = Config::default();
+        config.output.path = path.to_string_lossy().into();
+
+        let mut c = event_consumer();
+        c.sink.output = EventConsumer::prepare_output(&config).unwrap();
+        c.sink.config = config;
+        c.sink.flush_when_idle = true;
+
+        let (sender, receiver) = mpsc::sync_channel(4);
+        sender.send(prctl_event(task_info(100, creds(0)))).unwrap();
+
+        // while events are waiting, serialized events stay buffered
+        assert!(Command::next_event(&mut c, &receiver).is_some());
+        c.sink.serialize_print(&serde_json::json!({"n": 1}));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+
+        // once the queue is empty, they are written before waiting
+        let late = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            sender.send(prctl_event(task_info(100, creds(0)))).unwrap();
+        });
+        assert!(Command::next_event(&mut c, &receiver).is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"n\":1}\n");
+        late.join().unwrap();
     }
 
     fn task_info(pid: i32, creds: creds::Creds) -> TaskInfo {
