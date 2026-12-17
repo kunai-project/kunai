@@ -51,7 +51,7 @@ use kunai::util::namespace::{Mnt, Namespace};
 use kunai_macros::StrEnum;
 use libc::{RLIM_INFINITY, RLIMIT_MEMLOCK};
 use log::LevelFilter;
-use lru_st::collections::{LruHashMap, LruHashSet};
+use lru_st::collections::LruHashSet;
 use pure_magic::MagicDb;
 use serde::{Deserialize, Serialize};
 
@@ -928,8 +928,6 @@ struct EventConsumer<'s> {
     tcp_dns_streams: TcpDnsStreams,
     // account tables resolved for the event being handled, by namespace
     event_tables: Vec<(Mnt, AccountTables)>,
-    // account tables by namespace, with the time they were last checked
-    account_tables: LruHashMap<Mnt, (std::time::Instant, AccountTables)>,
     sink: EventSink<'s>,
 }
 
@@ -1293,7 +1291,6 @@ impl EventConsumer<'_> {
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
             event_tables: Vec::new(),
-            account_tables: LruHashMap::with_max_entries(ACCOUNT_TABLES_CACHE_SIZE),
             sink: EventSink {
                 config,
                 json_buf: Vec::new(),
@@ -2154,21 +2151,12 @@ impl EventConsumer<'_> {
             if let Some((_, t)) = self.event_tables.iter().find(|(n, _)| *n == ns) {
                 return t.clone();
             }
-            // checking the account files is most of the cost, so tables
-            // are reused across events for a bounded time
-            let now = std::time::Instant::now();
+            // across events, tables are reused for a bounded time
             let refresh = self.sink.config.account_tables_refresh();
-            if let Some((checked, t)) = self.account_tables.get(&ns)
-                && now.duration_since(*checked) < refresh
-            {
-                let t = t.clone();
-                self.event_tables.push((ns, t.clone()));
-                return t;
-            }
             let t = self
                 .sink
                 .caches
-                .get_user_group_in_ns(ns)
+                .get_user_group_in_ns(ns, refresh)
                 .inspect_err(|e| {
                     let mut ti = *ti;
                     // fixes the random part to have a searchable uuid for error investigation
@@ -2181,7 +2169,6 @@ impl EventConsumer<'_> {
                     )
                 })
                 .unwrap_or_default();
-            self.account_tables.insert(ns, (now, t.clone()));
             self.event_tables.push((ns, t.clone()));
             t
         };
@@ -2616,10 +2603,6 @@ impl Stats {
 const EVENT_HOLD: Duration = Duration::from_millis(100);
 
 const CONSUMER_QUEUE_SIZE: usize = 512;
-
-/// Mount namespaces whose account tables are kept between events; the
-/// least recently used are dropped, which also forgets dead namespaces.
-const ACCOUNT_TABLES_CACHE_SIZE: usize = 1024;
 
 /// Number of past timestamps the consumer checks event order against.
 #[cfg(debug_assertions)]
@@ -4475,7 +4458,6 @@ mod tests {
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
             event_tables: Vec::new(),
-            account_tables: LruHashMap::with_max_entries(ACCOUNT_TABLES_CACHE_SIZE),
             sink: EventSink {
                 config: Config::default(),
                 json_buf: Vec::new(),
@@ -4538,37 +4520,59 @@ mod tests {
     }
 
     #[test]
-    fn account_tables_reused_within_refresh_interval() {
-        let in_ns = |tgid: i32, ns: u32| {
+    fn account_tables_shared_by_task_parent_and_target() {
+        let pid = process::id();
+        let ns: Mnt = Mnt::from_pid(pid).expect("own mount namespace");
+        let mut c = event_consumer();
+        c.system_info.mount_ns = ns;
+        c.sink
+            .caches
+            .cache_mnt_ns(pid as i32, ns, None)
+            .expect("own namespace opens");
+        let task = {
             let mut t = TaskInfo {
-                tgid,
-                pid: tgid,
+                tgid: pid as i32,
+                pid: pid as i32,
                 ..Default::default()
             };
-            t.namespaces.mnt = Some(ns).into();
+            t.namespaces.mnt = Some(ns.inum).into();
             t
         };
-        let event = || clone_event(in_ns(200, 42), in_ns(199, 42));
-        let checked = |c: &mut EventConsumer| {
-            let ns: Mnt = Mnt::from_inum(42);
-            c.account_tables.get(&ns).map(|(at, _)| *at)
+
+        // task, parent and the target of a kill or ptrace, all in one event
+        c.event_tables.clear();
+        let infos: Vec<_> = (0..3)
+            .map(|_| c.build_task_additional_info(ns, &task))
+            .collect();
+        assert_eq!(c.event_tables.len(), 1);
+        for i in &infos {
+            assert!(same_tables(&i.users, &infos[0].users));
+            assert!(same_tables(&i.groups, &infos[0].groups));
+            // the host is the task's namespace here
+            assert!(same_tables(&i.host_users, &infos[0].users));
+        }
+
+        // reused tables resolve like tables read for this lookup only
+        let fresh = c
+            .sink
+            .caches
+            .get_user_group_in_ns(ns, std::time::Duration::ZERO)
+            .expect("own account files read");
+        let name = |u: &Option<Arc<kunai::util::account::Users>>| {
+            u.as_ref()
+                .and_then(|u| u.get_by_uid(0))
+                .map(|e| e.name.clone())
         };
+        assert!(name(&fresh.0).is_some(), "uid 0 resolves on the host");
+        assert_eq!(name(&infos[0].users), name(&fresh.0));
+    }
 
-        // within the default interval the next event reuses the tables
-        let mut c = event_consumer();
-        c.handle_event(event());
-        let first = checked(&mut c).expect("tables kept after the first event");
-        c.handle_event(event());
-        assert_eq!(checked(&mut c), Some(first));
-
-        // a zero interval checks the account files on every event
-        let mut c = event_consumer();
-        c.sink.config.account_tables_refresh = Some(std::time::Duration::ZERO);
-        c.handle_event(event());
-        let first = checked(&mut c).expect("tables kept after the first event");
-        thread::sleep(std::time::Duration::from_millis(1));
-        c.handle_event(event());
-        assert!(checked(&mut c).is_some_and(|at| at > first));
+    fn same_tables<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     fn clone_event(task: TaskInfo, parent: TaskInfo) -> EbpfEvent {

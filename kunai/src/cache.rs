@@ -22,8 +22,8 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
 
@@ -378,6 +378,27 @@ struct Key {
 
 pub type AccountTables = (Option<Arc<Users>>, Option<Arc<Groups>>);
 
+/// Account tables of a mount namespace, kept for reuse by later events.
+struct NsAccountTables {
+    // handle the tables were read through: a namespace released and created
+    // again, possibly under the same inode number, gets a new one
+    handle: Weak<Switcher<Mnt>>,
+    read_at: Instant,
+    tables: AccountTables,
+}
+
+/// True if `err` from opening an account file is an answer, such as a file
+/// missing from a distroless container, rather than a failure worth retrying.
+fn is_definitive_open_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::IoError(e) if matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
+        )
+    )
+}
+
 /// Opens `path` of the current mount namespace `ns`, see [OpenedFile::new].
 fn open_keyed(ns: Mnt, path: &Path) -> Result<(OpenedFile, Key), Error> {
     let file = OpenedFile::new(path.as_path())?;
@@ -392,9 +413,9 @@ fn ns_account_table<T: AccountTable>(
     file: OpenedFile,
     key: Key,
     cache: &mut LruHashMap<Key, Option<Arc<T>>>,
-) -> Option<Arc<T>> {
+) -> (Option<Arc<T>>, bool) {
     if let Some(t) = cache.get(&key) {
-        return t.clone();
+        return (t.clone(), true);
     }
 
     let parsed = file
@@ -410,12 +431,29 @@ fn ns_account_table<T: AccountTable>(
         });
     // I/O errors may be transient, so the next event retries them
     if matches!(parsed, Err(account::Error::Io(_))) {
-        return None;
+        return (None, false);
     }
 
     let t = parsed.ok().map(Arc::new);
     cache.insert(key, t.clone());
-    t
+    (t, true)
+}
+
+/// Gets the table of an account file [open_keyed] as `opened`, and whether
+/// the result is definitive, see [is_definitive_open_error].
+fn ns_account_table_of<T: AccountTable>(
+    ns: Mnt,
+    path: &str,
+    opened: Result<(OpenedFile, Key), Error>,
+    cache: &mut LruHashMap<Key, Option<Arc<T>>>,
+) -> (Option<Arc<T>>, bool) {
+    match opened {
+        Ok((file, key)) => ns_account_table(file, key, cache),
+        Err(e) => {
+            log::debug!("{path} in mnt_ns={}: {e}", ns.inum);
+            (None, is_definitive_open_error(&e))
+        }
+    }
 }
 
 impl Key {
@@ -591,6 +629,8 @@ pub struct Caches {
     hashes: LruHashMap<Key, Arc<Hashes>>,
     users: LruHashMap<Key, Option<Arc<Users>>>,
     groups: LruHashMap<Key, Option<Arc<Groups>>>,
+    // account tables by mount namespace, reused for a bounded time
+    account_tables: LruHashMap<Mnt, NsAccountTables>,
     // valid user namespaces by inode, tasks keep theirs alive past eviction
     user_namespaces: LruHashMap<u32, Arc<UserNs>>,
     // warn only once, users may want a bigger cache
@@ -611,6 +651,7 @@ impl Caches {
             mnt_namespaces: Arc::new(Mutex::new(MntNsCache::with_max_entries(NS_CACHE_SIZE))),
             users: LruHashMap::with_max_entries(NS_CACHE_SIZE),
             groups: LruHashMap::with_max_entries(NS_CACHE_SIZE),
+            account_tables: LruHashMap::with_max_entries(NS_CACHE_SIZE),
             user_namespaces: LruHashMap::with_max_entries(NS_CACHE_SIZE),
             user_ns_evicted_in_use: false,
             hashes: LruHashMap::with_max_entries(cap),
@@ -678,27 +719,64 @@ impl Caches {
     /// any uid/gid can be resolved by the caller. They are shared behind an
     /// [Arc] to avoid copying the whole tables around. Each table is loaded
     /// independently, so a missing `/etc/passwd` doesn't prevent resolving groups.
-    pub fn get_user_group_in_ns(&mut self, ns: Mnt) -> Result<AccountTables, Error> {
+    ///
+    /// Tables read less than `max_age` ago, through the same namespace handle,
+    /// are reused without checking the account files again: checking them is
+    /// most of the cost of a lookup. Tables are kept only when the answer is
+    /// definitive, so a lookup that failed is retried by the next one.
+    pub fn get_user_group_in_ns(
+        &mut self,
+        ns: Mnt,
+        max_age: Duration,
+    ) -> Result<AccountTables, Error> {
+        let handle = self.mnt_ns_handle(ns)?;
+        if let Some(kept) = self.account_tables.get(&ns)
+            && kept.handle.as_ptr() == Arc::as_ptr(&handle)
+            && kept.read_at.elapsed() < max_age
+        {
+            return Ok(kept.tables.clone());
+        }
+
+        // the age counts from before reading, so that it never understates
+        let read_at = Instant::now();
+        let (tables, definitive) = self.read_user_group_in_ns(ns, &handle)?;
+        if definitive && !max_age.is_zero() {
+            self.account_tables.insert(
+                ns,
+                NsAccountTables {
+                    handle: Arc::downgrade(&handle),
+                    read_at,
+                    tables: tables.clone(),
+                },
+            );
+        } else {
+            self.account_tables.remove(&ns);
+        }
+        Ok(tables)
+    }
+
+    /// Reads the account tables of `ns` and tells whether the result is
+    /// definitive, see [is_definitive_open_error].
+    fn read_user_group_in_ns(
+        &mut self,
+        ns: Mnt,
+        handle: &Switcher<Mnt>,
+    ) -> Result<(AccountTables, bool), Error> {
         let (users_path, groups_path) = (Users::sys_path(), Groups::sys_path());
         // the reopen in ns_table relies on in_mnt_ns restoring our namespace
-        let (passwd, group) = self.in_mnt_ns(ns, || {
+        let (passwd, group) = Self::in_handle(handle, || {
             (
                 open_keyed(ns, &users_path.into()),
                 open_keyed(ns, &groups_path.into()),
             )
         })?;
 
-        let users = passwd
-            .inspect_err(|e| log::debug!("{users_path} in mnt_ns={}: {e}", ns.inum))
-            .ok()
-            .and_then(|(file, key)| ns_account_table(file, key, &mut self.users));
+        let (users, users_definitive) =
+            ns_account_table_of(ns, users_path, passwd, &mut self.users);
+        let (groups, groups_definitive) =
+            ns_account_table_of(ns, groups_path, group, &mut self.groups);
 
-        let groups = group
-            .inspect_err(|e| log::debug!("{groups_path} in mnt_ns={}: {e}", ns.inum))
-            .ok()
-            .and_then(|(file, key)| ns_account_table(file, key, &mut self.groups));
-
-        Ok((users, groups))
+        Ok(((users, groups), users_definitive && groups_definitive))
     }
 
     /// Gets hashes and, if `scanner` is set, signatures of `path`, reading
@@ -810,18 +888,23 @@ impl Caches {
     }
 
     fn in_mnt_ns<T>(&mut self, ns: Mnt, f: impl FnOnce() -> T) -> Result<T, Error> {
+        let handle = self.mnt_ns_handle(ns)?;
+        Self::in_handle(&handle, f)
+    }
+
+    /// Handle of mount namespace `ns`, see [MntNsCache].
+    fn mnt_ns_handle(&self, ns: Mnt) -> Result<Arc<Switcher<Mnt>>, Error> {
         // the lock is released before entering, so the event reader never
         // waits for work done in the namespace
-        let Some(mnt_ns) = self
-            .mnt_namespaces
+        self.mnt_namespaces
             .lock()
             .expect(MNT_NS_LOCK_POISONED)
             .get(&ns)
             .cloned()
-        else {
-            return Err(Error::UnknownMntNs(ns));
-        };
+            .ok_or(Error::UnknownMntNs(ns))
+    }
 
+    fn in_handle<T>(mnt_ns: &Switcher<Mnt>, f: impl FnOnce() -> T) -> Result<T, Error> {
         let res = mnt_ns.do_in_namespace(f);
 
         // we must be sure that we restore our namespace
@@ -1113,6 +1196,150 @@ mod tests {
         assert!(after.is_ok(), "{after:?}");
     }
 
+    // Child of a userns root test living in its own mount namespace, set up
+    // by `setup` (shell commands run in the namespace before it sleeps).
+    fn mnt_ns_child_with(setup: &str) -> (Child, Mnt) {
+        // a marker of its own, as tests run in parallel
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ready");
+        let mut child = Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "sh", "-c"])
+            .arg(format!(
+                "{setup} && touch {} && exec sleep 30",
+                marker.display()
+            ))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + FOREIGN_NS_TIMEOUT;
+        let ready = PathBuf::from(format!("/proc/{}/root", child.id()))
+            .join(marker.strip_prefix("/").unwrap());
+        loop {
+            if ready.exists()
+                && let Ok(ns) = Mnt::from_pid::<Mnt>(child.id())
+                && ns != self_mnt_ns()
+            {
+                return (child, ns);
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("namespace setup exited with {status}");
+            }
+            assert!(Instant::now() < deadline, "namespace setup timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn user_name(tables: &AccountTables, uid: u32) -> Option<String> {
+        let users = tables.0.as_ref()?;
+        Some(users.get_by_uid(uid)?.name.clone())
+    }
+
+    // a mount namespace whose /etc/passwd and /etc/group are files of ours,
+    // as account files of a container are
+    #[test]
+    fn account_tables_reused_for_max_age_through_same_handle() {
+        if std::env::var_os(USERNS_ROOT_CHILD_ENV).is_none() {
+            run_as_userns_root("account_tables_reused_for_max_age_through_same_handle");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (passwd, group) = (dir.path().join("passwd"), dir.path().join("group"));
+        let setup = format!(
+            "mount --bind {} /etc/passwd && mount --bind {} /etc/group",
+            passwd.display(),
+            group.display()
+        );
+        let set_user = move |name: &str| {
+            // written in place, so that the bind mount keeps showing it
+            fs::write(
+                &passwd,
+                format!("{name}:x:1000:1000::/home/{name}:/bin/sh\n"),
+            )
+            .unwrap()
+        };
+        fs::write(&group, "staff:x:50:\n").unwrap();
+        set_user("alice");
+        let (mut child, ns) = mnt_ns_child_with(&setup);
+        let pid = child.id() as i32;
+        let long = Duration::from_secs(3600);
+
+        let names = thread::spawn(move || {
+            // fresh fs_struct, like the event consumer
+            namespace::unshare(libc::CLONE_FS).unwrap();
+            let mut caches = Caches::with_max_entries(4);
+            caches.cache_mnt_ns(pid, ns, None).unwrap();
+            let name = |caches: &mut Caches, max_age| {
+                user_name(&caches.get_user_group_in_ns(ns, max_age).unwrap(), 1000)
+            };
+            let mut names = vec![name(&mut caches, long)];
+
+            // within max_age the tables are reused, after it they are read again
+            set_user("bob");
+            names.push(name(&mut caches, long));
+            names.push(name(&mut caches, Duration::ZERO));
+
+            // a zero max_age keeps nothing, the next lookup reads and keeps
+            set_user("carol");
+            names.push(name(&mut caches, long));
+            set_user("dave");
+            names.push(name(&mut caches, long));
+
+            // the namespace is released and opened again, as when its last
+            // process exited and a new one got the same inode number
+            caches.mnt_namespaces.lock().unwrap().switchers.remove(&ns);
+            caches.cache_mnt_ns(pid, ns, None).unwrap();
+            names.push(name(&mut caches, long));
+            names
+        })
+        .join()
+        .unwrap();
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let expected = ["alice", "alice", "bob", "carol", "carol", "dave"];
+        assert_eq!(names, expected.map(|n| Some(n.to_string())));
+    }
+
+    #[test]
+    fn missing_account_files_are_kept_as_answer() {
+        if std::env::var_os(USERNS_ROOT_CHILD_ENV).is_none() {
+            run_as_userns_root("missing_account_files_are_kept_as_answer");
+            return;
+        }
+
+        // an empty /etc, as in a distroless container
+        let (mut child, ns) = mnt_ns_child_with("mount -t tmpfs none /etc");
+        let pid = child.id() as i32;
+
+        let (tables, kept) = thread::spawn(move || {
+            namespace::unshare(libc::CLONE_FS).unwrap();
+            let mut caches = Caches::with_max_entries(4);
+            caches.cache_mnt_ns(pid, ns, None).unwrap();
+            let tables = caches
+                .get_user_group_in_ns(ns, Duration::from_secs(3600))
+                .unwrap();
+            (tables, caches.account_tables.contains_key(&ns))
+        })
+        .join()
+        .unwrap();
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(tables.0.is_none() && tables.1.is_none());
+        assert!(kept, "a missing file is an answer, not a failure to retry");
+    }
+
+    #[test]
+    fn account_tables_of_unknown_ns_are_not_kept() {
+        let mut caches = Caches::with_max_entries(4);
+        let unknown = Mnt::from_inum::<Mnt>(self_mnt_ns().inum.wrapping_add(1));
+
+        let res = caches.get_user_group_in_ns(unknown, Duration::from_secs(3600));
+
+        assert!(matches!(res, Err(Error::UnknownMntNs(_))), "{res:?}");
+        assert!(!caches.account_tables.contains_key(&unknown));
+    }
+
     #[test]
     fn ns_lock_released_while_in_mnt_ns() {
         let mut caches = Caches::with_max_entries(4);
@@ -1190,12 +1417,12 @@ mod file_tests {
 
     fn users_table(caches: &mut Caches, ns: Mnt, path: &std::path::Path) -> Option<Arc<Users>> {
         let (file, key) = open_keyed(ns, &path.to_path_buf().into()).ok()?;
-        ns_account_table(file, key, &mut caches.users)
+        ns_account_table(file, key, &mut caches.users).0
     }
 
     fn groups_table(caches: &mut Caches, ns: Mnt, path: &std::path::Path) -> Option<Arc<Groups>> {
         let (file, key) = open_keyed(ns, &path.to_path_buf().into()).ok()?;
-        ns_account_table(file, key, &mut caches.groups)
+        ns_account_table(file, key, &mut caches.groups).0
     }
 
     fn assert_no_digests(hashes: &Hashes) {
@@ -1601,8 +1828,12 @@ mod file_tests {
             let path = dir.path().join(name);
             fs::write(&path, content).unwrap();
             let (file, key) = open_keyed(ns, &path.into()).unwrap();
+            // rejected content is an answer, kept as such
             assert!(
-                ns_account_table(file, key.clone(), &mut caches.users).is_none(),
+                matches!(
+                    ns_account_table(file, key.clone(), &mut caches.users),
+                    (None, true)
+                ),
                 "{name}"
             );
             assert!(caches.users.contains_key(&key), "{name}");
@@ -1619,11 +1850,16 @@ mod file_tests {
         let opened = unreadable(file.as_file().metadata().unwrap());
         let key = Key::from_path_and_meta(ns, &path, &opened.meta).unwrap();
 
-        assert!(ns_account_table(opened, key.clone(), &mut caches.users).is_none());
+        assert!(matches!(
+            ns_account_table(opened, key.clone(), &mut caches.users),
+            (None, false)
+        ));
         assert!(!caches.users.contains_key(&key));
 
         let (file, key) = open_keyed(ns, &path).unwrap();
-        let users = ns_account_table(file, key, &mut caches.users).unwrap();
+        let (users, definitive) = ns_account_table(file, key, &mut caches.users);
+        assert!(definitive);
+        let users = users.unwrap();
         assert_eq!(users.get_by_uid(1000).unwrap().name, "user");
     }
 
