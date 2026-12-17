@@ -926,6 +926,8 @@ struct EventConsumer<'s> {
     table: ProcessTable,
     exited_tasks: u64,
     tcp_dns_streams: TcpDnsStreams,
+    // account tables resolved for the event being handled, by namespace
+    event_tables: Vec<(Mnt, AccountTables)>,
     sink: EventSink<'s>,
 }
 
@@ -1288,6 +1290,7 @@ impl EventConsumer<'_> {
             table: ProcessTable::with_capacity(512),
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
+            event_tables: Vec::new(),
             sink: EventSink {
                 config,
                 json_buf: Vec::new(),
@@ -2143,7 +2146,13 @@ impl EventConsumer<'_> {
     ) -> TaskAdditionalInfo {
         let host_ns = self.system_info.mount_ns;
         let mut tables = |ns: Mnt| {
-            self.sink
+            // task, parent and target of one event mostly share namespaces,
+            // and each lookup reopens the account files to validate its cache
+            if let Some((_, t)) = self.event_tables.iter().find(|(n, _)| *n == ns) {
+                return t.clone();
+            }
+            let t = self
+                .sink
                 .caches
                 .get_user_group_in_ns(ns)
                 .inspect_err(|e| {
@@ -2157,7 +2166,9 @@ impl EventConsumer<'_> {
                         ns.inum
                     )
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            self.event_tables.push((ns, t.clone()));
+            t
         };
 
         let (users, groups) = tables(mnt_ns);
@@ -2306,6 +2317,7 @@ impl EventConsumer<'_> {
     }
 
     fn handle_event(&mut self, evt: EbpfEvent) {
+        self.event_tables.clear();
         self.cache_namespaces(evt.info());
         self.track_task(evt.info());
 
@@ -4443,6 +4455,7 @@ mod tests {
             table: ProcessTable::default(),
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
+            event_tables: Vec::new(),
             sink: EventSink {
                 config: Config::default(),
                 json_buf: Vec::new(),
@@ -4471,6 +4484,37 @@ mod tests {
             creds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn account_tables_resolved_once_per_namespace() {
+        let mut c = event_consumer();
+        let in_ns = |tgid: i32, ns: u32| {
+            let mut t = TaskInfo {
+                tgid,
+                pid: tgid,
+                ..Default::default()
+            };
+            t.namespaces.mnt = Some(ns).into();
+            t
+        };
+        // a container task whose parent shares its namespace: the container
+        // and the host tables are each resolved once
+        let info = bpf_events::EventInfo {
+            etype: Type::Clone,
+            process: in_ns(200, 42),
+            parent: in_ns(199, 42),
+            ..Default::default()
+        };
+        c.event_tables.clear();
+        c.build_std_event_info(info);
+        let mut resolved: Vec<u32> = c.event_tables.iter().map(|(ns, _)| ns.inum).collect();
+        resolved.sort_unstable();
+        assert_eq!(resolved, [0, 42]);
+
+        // the next event starts from an empty set
+        c.handle_event(clone_event(in_ns(200, 42), in_ns(199, 42)));
+        assert_eq!(c.event_tables.len(), 2);
     }
 
     fn clone_event(task: TaskInfo, parent: TaskInfo) -> EbpfEvent {
