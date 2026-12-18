@@ -926,6 +926,8 @@ struct EventConsumer<'s> {
     table: ProcessTable,
     exited_tasks: u64,
     tcp_dns_streams: TcpDnsStreams,
+    // account tables resolved for the event being handled, by namespace
+    event_tables: Vec<(Mnt, AccountTables)>,
     sink: EventSink<'s>,
 }
 
@@ -1288,6 +1290,7 @@ impl EventConsumer<'_> {
             table: ProcessTable::with_capacity(512),
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
+            event_tables: Vec::new(),
             sink: EventSink {
                 config,
                 json_buf: Vec::new(),
@@ -2143,9 +2146,17 @@ impl EventConsumer<'_> {
     ) -> TaskAdditionalInfo {
         let host_ns = self.system_info.mount_ns;
         let mut tables = |ns: Mnt| {
-            self.sink
+            // task, parent and target of one event mostly share namespaces,
+            // and each lookup reopens the account files to validate its cache
+            if let Some((_, t)) = self.event_tables.iter().find(|(n, _)| *n == ns) {
+                return t.clone();
+            }
+            // across events, tables are reused for a bounded time
+            let refresh = self.sink.config.account_tables_refresh();
+            let t = self
+                .sink
                 .caches
-                .get_user_group_in_ns(ns)
+                .get_user_group_in_ns(ns, refresh)
                 .inspect_err(|e| {
                     let mut ti = *ti;
                     // fixes the random part to have a searchable uuid for error investigation
@@ -2157,7 +2168,9 @@ impl EventConsumer<'_> {
                         ns.inum
                     )
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            self.event_tables.push((ns, t.clone()));
+            t
         };
 
         let (users, groups) = tables(mnt_ns);
@@ -2306,6 +2319,7 @@ impl EventConsumer<'_> {
     }
 
     fn handle_event(&mut self, evt: EbpfEvent) {
+        self.event_tables.clear();
         self.cache_namespaces(evt.info());
         self.track_task(evt.info());
 
@@ -4443,6 +4457,7 @@ mod tests {
             table: ProcessTable::default(),
             exited_tasks: 0,
             tcp_dns_streams: TcpDnsStreams::default(),
+            event_tables: Vec::new(),
             sink: EventSink {
                 config: Config::default(),
                 json_buf: Vec::new(),
@@ -4470,6 +4485,93 @@ mod tests {
             },
             creds,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn account_tables_resolved_once_per_namespace() {
+        let mut c = event_consumer();
+        let in_ns = |tgid: i32, ns: u32| {
+            let mut t = TaskInfo {
+                tgid,
+                pid: tgid,
+                ..Default::default()
+            };
+            t.namespaces.mnt = Some(ns).into();
+            t
+        };
+        // a container task whose parent shares its namespace: the container
+        // and the host tables are each resolved once
+        let info = bpf_events::EventInfo {
+            etype: Type::Clone,
+            process: in_ns(200, 42),
+            parent: in_ns(199, 42),
+            ..Default::default()
+        };
+        c.event_tables.clear();
+        c.build_std_event_info(info);
+        let mut resolved: Vec<u32> = c.event_tables.iter().map(|(ns, _)| ns.inum).collect();
+        resolved.sort_unstable();
+        assert_eq!(resolved, [0, 42]);
+
+        // the next event starts from an empty set
+        c.handle_event(clone_event(in_ns(200, 42), in_ns(199, 42)));
+        assert_eq!(c.event_tables.len(), 2);
+    }
+
+    #[test]
+    fn account_tables_shared_by_task_parent_and_target() {
+        let pid = process::id();
+        let ns: Mnt = Mnt::from_pid(pid).expect("own mount namespace");
+        let mut c = event_consumer();
+        c.system_info.mount_ns = ns;
+        c.sink
+            .caches
+            .cache_mnt_ns(pid as i32, ns, None)
+            .expect("own namespace opens");
+        let task = {
+            let mut t = TaskInfo {
+                tgid: pid as i32,
+                pid: pid as i32,
+                ..Default::default()
+            };
+            t.namespaces.mnt = Some(ns.inum).into();
+            t
+        };
+
+        // task, parent and the target of a kill or ptrace, all in one event
+        c.event_tables.clear();
+        let infos: Vec<_> = (0..3)
+            .map(|_| c.build_task_additional_info(ns, &task))
+            .collect();
+        assert_eq!(c.event_tables.len(), 1);
+        for i in &infos {
+            assert!(same_tables(&i.users, &infos[0].users));
+            assert!(same_tables(&i.groups, &infos[0].groups));
+            // the host is the task's namespace here
+            assert!(same_tables(&i.host_users, &infos[0].users));
+        }
+
+        // reused tables resolve like tables read for this lookup only
+        let fresh = c
+            .sink
+            .caches
+            .get_user_group_in_ns(ns, std::time::Duration::ZERO)
+            .expect("own account files read");
+        let name = |u: &Option<Arc<kunai::util::account::Users>>| {
+            u.as_ref()
+                .and_then(|u| u.get_by_uid(0))
+                .map(|e| e.name.clone())
+        };
+        assert!(name(&fresh.0).is_some(), "uid 0 resolves on the host");
+        assert_eq!(name(&infos[0].users), name(&fresh.0));
+    }
+
+    fn same_tables<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         }
     }
 

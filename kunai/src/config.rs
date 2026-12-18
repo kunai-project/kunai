@@ -84,7 +84,21 @@ pub struct Config {
     pub output: Output,
     pub scanner: Scanner,
     pub events: BTreeMap<bpf_events::Type, Event>,
+    /// How long the user and group tables of a mount namespace are reused
+    /// before /etc/passwd and /etc/group are checked again. Zero checks
+    /// them on every event; unset means [DEFAULT_ACCOUNT_TABLES_REFRESH].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_duration",
+        deserialize_with = "deserialize_opt_duration"
+    )]
+    pub account_tables_refresh: Option<Duration>,
 }
+
+/// Matches the time events already wait in the reader to be put in order,
+/// so that reused tables are no older than the events they describe.
+pub const DEFAULT_ACCOUNT_TABLES_REFRESH: Duration = Duration::from_millis(100);
 
 impl Default for Config {
     fn default() -> Self {
@@ -124,6 +138,7 @@ impl Default for Config {
                 buffered: false,
             },
             events,
+            account_tables_refresh: None,
         }
     }
 }
@@ -167,6 +182,11 @@ impl Config {
             // allow to at least have something stable accross runs
             .or_else(host_uuid_from_boot_id)
             .unwrap_or_else(uuid::Uuid::new_v4)
+    }
+
+    pub fn account_tables_refresh(&self) -> Duration {
+        self.account_tables_refresh
+            .unwrap_or(DEFAULT_ACCOUNT_TABLES_REFRESH)
     }
 
     pub fn harden(mut self, value: bool) -> Self {
