@@ -703,15 +703,17 @@ impl Caches {
 
     /// Gets hashes and, if `scanner` is set, signatures of `path`, reading
     /// the file once for whatever is missing from the caches.
+    /// `before_read` runs before the file is read, which may block for long.
     pub fn get_scan_in_ns(
         &mut self,
         ns: Mnt,
         path: &Path,
         scanner: Option<&mut Scanner<'_>>,
         magic_db: &MagicDb,
+        before_read: impl FnOnce(),
     ) -> Result<ScanOutcome, Error> {
         let (file, key) = self.open_in_ns(ns, path)?;
-        Ok(self.scan_file(file, key, scanner, magic_db))
+        Ok(self.scan_file(file, key, scanner, magic_db, before_read))
     }
 
     fn scan_file(
@@ -720,6 +722,7 @@ impl Caches {
         key: Key,
         mut scanner: Option<&mut Scanner<'_>>,
         magic_db: &MagicDb,
+        before_read: impl FnOnce(),
     ) -> ScanOutcome {
         let size = file.meta.len();
 
@@ -742,6 +745,7 @@ impl Caches {
         let hashes = match (self.hashes.get(&key).cloned(), scanner) {
             (Some(hashes), None) => hashes,
             (hashes, scanner) => {
+                before_read();
                 // a reader failure only affects what missed the caches
                 let mut reader = file.reader();
 
@@ -786,11 +790,14 @@ impl Caches {
         }
     }
 
+    /// Gets the hashes of `path` in mount namespace `ns`. `before_read` runs
+    /// before the file is read, which may block for long.
     pub fn get_hashes_in_ns(
         &mut self,
         ns: Mnt,
         path: &Path,
         magic_db: &MagicDb,
+        before_read: impl FnOnce(),
     ) -> Result<Arc<Hashes>, Error> {
         let (file, key) = self.open_in_ns(ns, path)?;
 
@@ -798,6 +805,7 @@ impl Caches {
             return Ok(Arc::clone(h));
         }
 
+        before_read();
         let h = Arc::new(Hashes::from_file(key.path.clone(), file, magic_db));
         self.hashes.insert(key, Arc::clone(&h));
         Ok(h)
@@ -1284,10 +1292,10 @@ mod file_tests {
             assert!(OpenedFile::new(&path).is_err(), "{}", path.display());
             assert_no_digests(&Hashes::from_path_ref(&path, &db));
             let path = Path::Std(path);
-            assert!(caches.get_hashes_in_ns(ns, &path, &db).is_err());
+            assert!(caches.get_hashes_in_ns(ns, &path, &db, || ()).is_err());
             assert!(
                 caches
-                    .get_scan_in_ns(ns, &path, Some(&mut scanner), &db)
+                    .get_scan_in_ns(ns, &path, Some(&mut scanner), &db, || ())
                     .is_err()
             );
         }
@@ -1374,22 +1382,55 @@ mod file_tests {
         fs::write(&path, b"safe").unwrap();
         let cached_path = Path::Std(path.clone());
         assert_digests(
-            &caches.get_hashes_in_ns(ns, &cached_path, &db).unwrap(),
+            &caches
+                .get_hashes_in_ns(ns, &cached_path, &db, || ())
+                .unwrap(),
             b"safe",
         );
         let scan = caches
-            .get_scan_in_ns(ns, &cached_path, Some(&mut scanner), &db)
+            .get_scan_in_ns(ns, &cached_path, Some(&mut scanner), &db, || ())
             .unwrap();
         assert_eq!(scan.signatures.unwrap().as_ref(), ["safe"]);
         assert_eq!(scan.scan_error, None);
         fs::remove_file(&path).unwrap();
         fifo(&path);
-        assert!(caches.get_hashes_in_ns(ns, &cached_path, &db).is_err());
         assert!(
             caches
-                .get_scan_in_ns(ns, &cached_path, Some(&mut scanner), &db)
+                .get_hashes_in_ns(ns, &cached_path, &db, || ())
                 .is_err()
         );
+        assert!(
+            caches
+                .get_scan_in_ns(ns, &cached_path, Some(&mut scanner), &db, || ())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn before_read_runs_only_when_a_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = magic_db::load().unwrap();
+        let mut scanner = scanner();
+        let (mut caches, ns) = caches();
+        let path = Path::Std(dir.path().join("file"));
+        fs::write(path.as_path(), b"safe").unwrap();
+        let mut reads = 0;
+
+        // a miss reads the file, a hit does not
+        for _ in 0..2 {
+            caches
+                .get_hashes_in_ns(ns, &path, &db, || reads += 1)
+                .unwrap();
+        }
+        assert_eq!(reads, 1);
+
+        // the scan misses its signatures only once, hashes are cached
+        for _ in 0..2 {
+            caches
+                .get_scan_in_ns(ns, &path, Some(&mut scanner), &db, || reads += 1)
+                .unwrap();
+        }
+        assert_eq!(reads, 2);
     }
 
     #[test]
@@ -1466,7 +1507,7 @@ mod file_tests {
         // fresh caches: signatures and hashes share one reader
         let (mut caches, ns) = caches();
         let scan = caches
-            .get_scan_in_ns(ns, &Path::Std(path), Some(&mut scanner()), &db)
+            .get_scan_in_ns(ns, &Path::Std(path), Some(&mut scanner()), &db, || ())
             .unwrap();
         assert_eq!(scan.signatures.unwrap().as_ref(), ["safe"]);
         assert_eq!(scan.scan_error, None);
@@ -1481,7 +1522,7 @@ mod file_tests {
             .unwrap();
         let mut scanner = Scanner::with_rules(compiler.build());
         let scan = caches
-            .get_scan_in_ns(ns, &Path::Std(empty), Some(&mut scanner), &db)
+            .get_scan_in_ns(ns, &Path::Std(empty), Some(&mut scanner), &db, || ())
             .unwrap();
         assert_eq!(scan.signatures.unwrap().as_ref(), ["empty"]);
     }
@@ -1555,7 +1596,7 @@ mod file_tests {
         let path = Path::Std(file.path().to_path_buf());
         let key = Key::from_path_and_meta(ns, &path, &opened().meta).unwrap();
 
-        let scan = caches.scan_file(opened(), key.clone(), Some(&mut scanner), &db);
+        let scan = caches.scan_file(opened(), key.clone(), Some(&mut scanner), &db, || ());
         assert!(scan.signatures.is_none());
         assert!(scan.scan_error.unwrap().contains("reopen"));
         assert_no_digests(&scan.hashes);
@@ -1565,7 +1606,7 @@ mod file_tests {
 
         let cached = Arc::new(Hashes::with_error(key.path.clone(), 1, "cached".into()));
         caches.hashes.insert(key.clone(), Arc::clone(&cached));
-        let scan = caches.scan_file(opened(), key.clone(), Some(&mut scanner), &db);
+        let scan = caches.scan_file(opened(), key.clone(), Some(&mut scanner), &db, || ());
         assert!(Arc::ptr_eq(&scan.hashes, &cached));
         assert!(scan.signatures.is_none());
         assert!(scan.scan_error.unwrap().contains("reopen"));
@@ -1574,7 +1615,7 @@ mod file_tests {
         caches
             .signatures
             .insert(key.clone(), Ok(Arc::from(["cached".to_string()])));
-        let scan = caches.scan_file(opened(), key, Some(&mut scanner), &db);
+        let scan = caches.scan_file(opened(), key, Some(&mut scanner), &db, || ());
         assert_eq!(scan.signatures.unwrap().as_ref(), ["cached"]);
         assert_eq!(scan.scan_error, None);
         assert!(scan.hashes.error.as_ref().unwrap().contains("reopen"));
@@ -1707,7 +1748,7 @@ mod file_tests {
     fn assert_swap_detected(caches: &mut Caches, ns: Mnt, path: &Path) {
         let db = magic_db::load().unwrap();
         let err = caches
-            .get_scan_in_ns(ns, path, Some(&mut scanner()), &db)
+            .get_scan_in_ns(ns, path, Some(&mut scanner()), &db, || ())
             .err()
             .expect("a swapped file must not be scanned");
         // callers match the variant to tell a swap apart from other scan errors
@@ -1764,6 +1805,7 @@ mod file_tests {
                 &Path::Std(file.path().to_path_buf()),
                 Some(&mut scanner),
                 &db,
+                || (),
             )
             .unwrap();
         assert_eq!(scan.signatures.unwrap().as_ref(), ["prefix"]);
@@ -1800,7 +1842,7 @@ mod file_tests {
         let timeout = Error::ScanError(yara_x::ScanError::Timeout).to_string();
 
         let scan = caches
-            .get_scan_in_ns(ns, &path, Some(&mut slow_scanner), &db)
+            .get_scan_in_ns(ns, &path, Some(&mut slow_scanner), &db, || ())
             .unwrap();
         assert_eq!(scan.signatures, None);
         assert_eq!(scan.scan_error, Some(timeout.clone()));
@@ -1812,7 +1854,7 @@ mod file_tests {
             .unwrap();
         let mut fast_scanner = Scanner::with_rules(compiler.build());
         let scan = caches
-            .get_scan_in_ns(ns, &path, Some(&mut fast_scanner), &db)
+            .get_scan_in_ns(ns, &path, Some(&mut fast_scanner), &db, || ())
             .unwrap();
         assert_eq!(scan.signatures, None);
         assert_eq!(scan.scan_error, Some(timeout));
